@@ -25,6 +25,11 @@ class FakeResponse:
 
 class OpenRouterTests(unittest.TestCase):
     def setUp(self):
+        self.config_dir = tempfile.TemporaryDirectory()
+        self.addCleanup(self.config_dir.cleanup)
+        self.config = patch.object(search, "ENV_FILE", Path(self.config_dir.name) / ".env")
+        self.config.start()
+        self.addCleanup(self.config.stop)
         self.env = patch.dict(os.environ, {"OPENROUTER_API_KEY": "test-key"})
         self.env.start()
         self.model = search.Model()
@@ -92,6 +97,21 @@ class OpenRouterTests(unittest.TestCase):
         self.assertFalse(model.ready())
         with self.assertRaises(RuntimeError):
             model.embed_query("test")
+
+    def test_key_is_loaded_from_dotenv(self):
+        search.ENV_FILE.write_text("OPENROUTER_API_KEY=clave-de-prueba\n", encoding="utf-8")
+        model = search.Model()
+        self.assertTrue(model.ready())
+        self.assertEqual(model._key, "clave-de-prueba")
+
+    def test_empty_dotenv_falls_back_to_environment(self):
+        search.ENV_FILE.write_text("OPENROUTER_API_KEY=\n", encoding="utf-8")
+        self.assertEqual(search.Model()._key, "test-key")
+
+    def test_windows_browser_profile_is_outside_project(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            with patch.object(search.sys, "platform", "win32"), patch.dict(os.environ, {"LOCALAPPDATA": tmp}):
+                self.assertEqual(search.browser_profile_dir(), Path(tmp) / "EricBusquedaSemantica" / "chrome-app")
 
     def test_small_demo_with_simulated_api(self):
         folder = Path(__file__).resolve().parent.parent / "demo-pequena"

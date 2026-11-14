@@ -18,7 +18,7 @@ button{font:inherit;color:inherit;cursor:pointer;border:0;background:none}
 .hidden{display:none!important}
 
 /* ---------- top bar ---------- */
-.topbar{position:sticky;top:0;z-index:10;display:flex;align-items:center;gap:18px;padding:18px 32px;background:linear-gradient(var(--bg) 75%,#0d0e1100)}
+.topbar{position:sticky;top:0;z-index:10;display:flex;align-items:center;flex-wrap:wrap;gap:18px;padding:18px 32px;background:linear-gradient(var(--bg) 75%,#0d0e1100)}
 .brand{display:flex;align-items:center;gap:10px;font-weight:650;letter-spacing:-.01em;white-space:nowrap}
 .brand i{width:28px;height:28px;border-radius:8px;background:conic-gradient(from 210deg,#6f8cff,#b48cff,#ff8cb4,#ffb547,#6f8cff);display:block;position:relative}
 .brand i::after{content:"";position:absolute;inset:7px;border-radius:50%;border:2.5px solid #0d0e11}
@@ -47,6 +47,7 @@ button{font:inherit;color:inherit;cursor:pointer;border:0;background:none}
 .progress{width:min(760px,92vw)}
 .progress .title{display:flex;justify-content:space-between;align-items:baseline;margin-bottom:18px;gap:16px}
 .progress h2{margin:0;font-size:30px;letter-spacing:-.02em;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.selected-folder{color:var(--muted);overflow-wrap:anywhere;margin:12px 0}
 .progress .pct{font-size:64px;font-weight:700;letter-spacing:-.04em;font-variant-numeric:tabular-nums}
 .track{height:10px;border-radius:99px;background:var(--layer2);overflow:hidden}
 .track div{height:100%;width:0;border-radius:99px;background:linear-gradient(90deg,#6f8cff,#d2a8ff,#ffb0c8);transition:width .3s}
@@ -98,6 +99,20 @@ body.scores .name .sim{display:inline}
 .via{font-size:12px;color:var(--faint);margin-top:auto}
 .empty{grid-column:1/-1;text-align:center;color:var(--faint);padding:80px 0;font-size:17px}
 
+/* ---------- questions with sources ---------- */
+.rag{margin:24px 0 8px;padding:22px;border:1px solid var(--border);border-radius:var(--radius);background:var(--layer)}
+.rag h2{font-size:21px;margin:0 0 6px}
+.rag .hint{color:var(--muted);font-size:14px;margin:0 0 14px;overflow-wrap:anywhere}
+.rag form{display:flex;gap:12px;align-items:flex-end;flex-wrap:wrap}
+.rag textarea{flex:1;min-width:200px;resize:vertical;min-height:74px;padding:12px;border-radius:10px;border:1px solid var(--border);background:var(--bg);color:var(--text);font:inherit}
+.rag button[type=submit]{padding:13px 22px;background:var(--accent);color:white;border-radius:10px;font-weight:600}
+.rag button:disabled{opacity:.5;cursor:wait}
+.rag-status{color:var(--muted);font-size:14px;margin-top:12px;overflow-wrap:anywhere}
+.rag-answer{white-space:pre-wrap;overflow-wrap:anywhere;line-height:1.65;margin-top:16px}
+.rag-sources{display:flex;gap:8px;flex-wrap:wrap;margin-top:14px}
+.rag-sources button{background:var(--layer2);border:1px solid var(--border);border-radius:10px;padding:10px 12px;text-align:left;overflow-wrap:anywhere;max-width:100%}
+.rag-sources button:hover{border-color:var(--accent)}
+
 /* ---------- viewer ---------- */
 .veil{position:fixed;inset:0;background:#000c;backdrop-filter:blur(8px);z-index:50;display:grid;place-items:center;padding:28px;animation:fade .2s}
 @keyframes fade{from{opacity:0}}
@@ -137,6 +152,7 @@ body.scores .name .sim{display:inline}
     <b id="folderName"></b>
   </button>
   <div class="spacer"></div>
+  <div class="pill" id="pillDatabase" title="Estado de la última sincronización"><span class="dot"></span><span>PostgreSQL…</span></div>
   <div class="pill" id="pillModel"><span class="dot"></span><span>Loading model…</span></div>
   <div class="pill" id="pillNet"><span class="dot"></span><span>Checking connection…</span></div>
 </header>
@@ -161,6 +177,7 @@ body.scores .name .sim{display:inline}
 <section class="center hidden" id="viewIndex">
   <div class="progress">
     <div class="title"><h2 id="indexTitle">Indexing</h2><div class="pct" id="pct">0%</div></div>
+    <div class="selected-folder" id="selectedFolder"></div>
     <div class="track"><div id="bar"></div></div>
     <div class="phase"><span id="phase">Preparing…</span><span class="current" id="current"></span></div>
     <div class="counters">
@@ -196,6 +213,19 @@ body.scores .name .sim{display:inline}
       <button class="chip" data-type="pdf">PDFs</button>
       <span class="info" id="info"></span>
     </div>
+    <section class="rag" aria-labelledby="ragTitle">
+      <h2 id="ragTitle">Preguntar a los documentos</h2>
+      <p class="hint" id="ragScope">Las respuestas usan la carpeta indexada activa.</p>
+      <form id="ragForm">
+        <textarea id="ragQuestion" aria-label="Pregunta sobre los documentos" maxlength="2000" rows="2"
+          placeholder="Por ejemplo: ¿Qué plan cuesta 99 al mes?"></textarea>
+        <button type="submit" id="btnAsk">Preguntar</button>
+      </form>
+      <div class="rag-status" id="ragModel"></div>
+      <div class="rag-status" id="ragStatus" role="status" aria-live="polite">Enter para preguntar · Mayús+Enter para otra línea.</div>
+      <div class="rag-answer" id="ragAnswer"></div>
+      <div class="rag-sources" id="ragSources" aria-label="Fuentes de la respuesta"></div>
+    </section>
   </div>
   <main class="grid" id="grid"></main>
 </section>
@@ -224,6 +254,9 @@ body.scores .name .sim{display:inline}
 const $ = s => document.querySelector(s);
 const views = {start: $('#viewStart'), index: $('#viewIndex'), search: $('#viewSearch')};
 let status = {}, type = 'all', last = null, pendingFolder = null, results = [], opened = null;
+let picking = false, startingIndex = false, indexingFolder = null;
+let searchRequest = 0;
+let asking = false, ragRequest = 0, ragScope = '', ragSources = [];
 
 function show(name){ for (const k in views) views[k].classList.toggle('hidden', k !== name); }
 const fmtTime = s => s < 60 ? `${Math.round(s)} s` : `${Math.floor(s/60)} min ${String(Math.round(s%60)).padStart(2,'0')} s`;
@@ -244,15 +277,41 @@ async function poll(){
   const pn = $('#pillNet');
   pn.classList.toggle('offline', !status.online);
   pn.querySelector('span:last-child').textContent = status.online ? 'Online · embeddings sent to OpenRouter' : 'Offline · OpenRouter requires internet';
+  const db = status.database || {state: 'disabled'}, pd = $('#pillDatabase');
+  pd.querySelector('span:last-child').textContent = db.state === 'synced'
+    ? `PostgreSQL · ${db.vectors} vectores sincronizados`
+    : db.state === 'error' ? 'PostgreSQL · error de sincronización'
+    : db.state === 'disabled' ? 'PostgreSQL · sin configurar' : 'PostgreSQL · pendiente';
+  pd.querySelector('.dot').style.background = db.state === 'synced' ? 'var(--accent)' : db.state === 'error' ? '#e5484d' : 'var(--warn)';
+  pd.title = db.error || (db.folder ? `${db.database} · ${db.folder}` : 'La primera caja busca en el índice local.');
 
   const p = status.progress || {};
-  if (p.active){ paintProgress(p); show('index'); }
-  else if (p.phase === 'Done' && views.index.offsetParent && !pendingFolder){ paintProgress(p); setTimeout(enterSearch, 1400); status.progress.phase = ''; }
-  else if (p.phase === 'Error'){ $('#phase').textContent = 'Error: ' + p.error; }
+  // Polling an old job must not overwrite a new selection or a submitted request.
+  if (!picking && !startingIndex && !pendingFolder){
+    if (p.active){
+      indexingFolder = p.folder;
+      folderControls(true);
+      paintProgress(p); show('index');
+    } else {
+      folderControls(false);
+      if (p.phase === 'Done' && views.index.offsetParent){
+        paintProgress(p); indexingFolder = null; enterSearch();
+      } else if (p.phase === 'Error' && views.index.offsetParent){
+        paintProgress(p);
+        $('#phase').textContent = 'Error: ' + p.error;
+        $('#confirm').classList.remove('hidden');
+      }
+    }
+  }
 
   const ix = status.index;
-  $('#btnFolder').classList.toggle('hidden', !ix);
-  if (ix) $('#folderName').textContent = ix.name;
+  updateRagStatus();
+  const folder = pendingFolder || indexingFolder || (p.active && p.folder) || (ix && ix.folder);
+  $('#btnFolder').classList.toggle('hidden', !folder);
+  if (folder){
+    $('#folderName').textContent = folderName(folder);
+    $('#btnFolder').title = folder;
+  }
   const bc = $('#btnContinue');
   bc.classList.toggle('hidden', !ix);
   if (ix) bc.textContent = `Continue with “${ix.name}”`;
@@ -260,7 +319,8 @@ async function poll(){
 
 function paintProgress(p){
   const pct = p.total ? Math.min(100, Math.round(p.done / p.total * 100)) : 0;
-  $('#indexTitle').textContent = p.phase === 'Done' ? 'Done' : 'Indexing';
+  $('#indexTitle').textContent = p.folder ? folderName(p.folder) : 'Indexing';
+  if (p.folder) $('#selectedFolder').textContent = p.folder;
   $('#pct').textContent = pct + '%';
   $('#bar').style.width = pct + '%';
   $('#phase').textContent = p.phase === 'Done' ? `Done in ${fmtTime(p.seconds || 0)}` : (p.phase || '') + '…';
@@ -273,26 +333,66 @@ function paintProgress(p){
 }
 
 // ---------------- pick and index
+function folderName(folder){ return folder.split(/[\\/]/).filter(Boolean).pop() || folder; }
+function folderControls(disabled){
+  for (const id of ['#btnPick', '#btnOther', '#btnFolder']) $(id).disabled = disabled;
+  $('#btnIndex').disabled = disabled || !pendingFolder;
+}
 async function pick(){
-  const d = await api('/pick-folder', {method:'POST'});
-  if (d.manual) d.folder = prompt('Type the full path of the folder you want to index:');
-  if (!d.folder) return;
-  pendingFolder = d.folder;
-  show('index');
-  $('#indexTitle').textContent = d.folder.split(/[\\/]/).pop();
-  $('#pct').textContent = '';
-  $('#bar').style.width = '0';
-  $('#phase').textContent = d.folder;
-  $('#current').textContent = '';
-  ['#cImages','#cPdfs','#cPages','#cTime'].forEach(s => $(s).textContent = '–');
-  $('#confirm').classList.remove('hidden');
+  if (picking || startingIndex || status.progress?.active) return;
+  picking = true;
+  folderControls(true);
+  try {
+    const d = await api('/pick-folder', {method:'POST'});
+    if (d.manual) d.folder = prompt('Type the full path of the folder you want to index:');
+    if (!d.folder || !d.folder.trim()) return;
+    const info = await api('/folder-info', {method:'POST', body: JSON.stringify({folder: d.folder})});
+    pendingFolder = info.folder;
+    resetRag();
+    indexingFolder = null;
+    show('index');
+    $('#indexTitle').textContent = info.name;
+    $('#selectedFolder').textContent = info.folder;
+    $('#folderName').textContent = info.name;
+    $('#btnFolder').title = info.folder;
+    $('#pct').textContent = '';
+    $('#bar').style.width = '0';
+    $('#phase').textContent = `${info.files} archivos (imágenes y PDF, incluidas subcarpetas)`;
+    $('#current').textContent = '';
+    $('#cImages').textContent = info.images;
+    $('#cPdfs').textContent = info.pdfs;
+    $('#cPages').textContent = '–';
+    $('#cTime').textContent = '–';
+    $('#confirm').classList.remove('hidden');
+  } catch(e){
+    pendingFolder = null;
+    show('index');
+    $('#phase').textContent = e.message;
+    $('#confirm').classList.remove('hidden');
+  } finally {
+    picking = false;
+    folderControls(false);
+  }
 }
 async function startIndexing(){
-  const folder = pendingFolder; pendingFolder = null;
+  if (startingIndex || picking || !pendingFolder) return;
+  const folder = pendingFolder;
+  startingIndex = true;
+  resetRag();
+  folderControls(true);
   try {
     const d = await api('/index', {method:'POST', body: JSON.stringify({folder, rebuild: true})});
+    pendingFolder = null;
+    indexingFolder = d.folder;
+    results = [];
+    $('#grid').innerHTML = '';
+    $('#confirm').classList.add('hidden');
     if (d.already_indexed) enterSearch();
-  } catch(e){ $('#phase').textContent = e.message; pendingFolder = folder; }
+  } catch(e){ $('#phase').textContent = e.message; }
+  finally {
+    startingIndex = false;
+    folderControls(!pendingFolder);
+  }
 }
 $('#btnPick').onclick = pick;
 $('#btnOther').onclick = pick;
@@ -312,21 +412,41 @@ function indexSummary(s){
 }
 
 // ---------------- search
+function resetSearch(){
+  searchRequest++;
+  results = [];
+  last = null;
+  $('#grid').innerHTML = '';
+  $('#info').textContent = '';
+  $('#queryImage').classList.add('hidden');
+  $('#queryImageSrc').removeAttribute('src');
+  $('#queryImageText').textContent = '';
+  if (opened && !opened.rag) closeViewer();
+}
 function search(){
   const q = $('#q').value.trim();
   if (!q) return;
   $('#queryImage').classList.add('hidden');
   last = {mode:'text', q};
-  run(`/search?q=${encodeURIComponent(q)}&type=${type}&n=24`);
+  return run(`/search?q=${encodeURIComponent(q)}&type=${type}&n=24`);
 }
 async function run(url, opts){
+  const request = ++searchRequest, scope = currentRagScope();
+  resetRag();
+  updateRagStatus();
+  results = [];
+  $('#grid').innerHTML = '';
+  if (opened) closeViewer();
   $('#info').textContent = 'Searching…';
   try {
     const d = await api(url, opts);
+    if (request !== searchRequest || scope !== currentRagScope()) return;
     results = d.results;
     paint(d.results);
     $('#info').textContent = `${d.results.length} results · ${d.ms} ms`;
-  } catch(e){ $('#info').textContent = e.message; }
+  } catch(e){
+    if (request === searchRequest && scope === currentRagScope()) $('#info').textContent = e.message;
+  }
 }
 function highlight(text){
   if (!last || last.mode !== 'text') return esc(text);
@@ -385,22 +505,95 @@ document.querySelectorAll('.chip').forEach(c => c.onclick = () => {
   else if (last.mode === 'image') searchWithImage(last.file);
 });
 
+// ---------------- questions (independent of the first search box)
+function currentRagScope(){
+  const ix = status.index;
+  return ix ? JSON.stringify([ix.folder, ix.revision]) : '';
+}
+function resetRag(){
+  ragRequest++;
+  asking = false;
+  ragSources = [];
+  $('#ragAnswer').textContent = '';
+  $('#ragSources').innerHTML = '';
+  $('#ragStatus').textContent = 'Enter para preguntar · Mayús+Enter para otra línea.';
+  $('#btnAsk').textContent = 'Preguntar';
+  if (opened?.rag) closeViewer();
+}
+function updateRagStatus(){
+  const scope = currentRagScope();
+  if (scope !== ragScope || (status.progress?.active && asking)){
+    resetRag();
+    ragScope = scope;
+  }
+  const ix = status.index, config = status.rag;
+  $('#ragScope').textContent = ix ? `Carpeta consultada: ${ix.folder}` : 'Selecciona e indexa una carpeta.';
+  $('#ragModel').textContent = config
+    ? `Modelo: ${config.model}${config.reasoning_enabled ? ' · razonamiento activado' : ''} · hasta ${config.max_sources} fuentes por pregunta · se envían sus textos e imágenes a OpenRouter`
+    : 'Servicio de preguntas no disponible en esta ejecución.';
+  const blocked = !ix || !config?.ready || !ix.revision || status.progress?.active || picking || pendingFolder || startingIndex;
+  $('#btnAsk').disabled = asking || !!blocked;
+  if (config?.error && !asking) $('#ragStatus').textContent = config.error;
+}
+async function askDocuments(){
+  const question = $('#ragQuestion').value.trim();
+  if (!question || asking || picking || pendingFolder || startingIndex || status.progress?.active) return;
+  const ix = status.index;
+  if (!ix?.revision){ $('#ragStatus').textContent = 'Selecciona e indexa una carpeta antes de preguntar.'; return; }
+  resetSearch();
+  resetRag();
+  const scope = currentRagScope(), request = ++ragRequest;
+  asking = true;
+  $('#btnAsk').disabled = true;
+  $('#btnAsk').textContent = 'Consultando…';
+  $('#ragStatus').textContent = 'Buscando evidencia en PostgreSQL y preparando la respuesta…';
+  try {
+    const data = await api('/ask', {method: 'POST', headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({question, folder: ix.folder, revision: ix.revision})});
+    if (request !== ragRequest || scope !== currentRagScope()) return;
+    if (data.folder !== ix.folder || data.revision !== ix.revision) throw new Error('La respuesta pertenece a otro índice. Vuelve a preguntar.');
+    // Generated text is displayed literally, never interpreted as HTML.
+    $('#ragAnswer').textContent = data.answer;
+    ragSources = data.sources;
+    $('#ragSources').innerHTML = ragSources.map((s, i) =>
+      `<button type="button" data-source="${i}">[${esc(s.citation)}] ${esc(s.rel)}${s.page ? ` · página ${s.page}` : ''}</button>`).join('');
+    $('#ragSources').querySelectorAll('button').forEach(button => {
+      button.onclick = () => {
+        const source = ragSources[Number(button.dataset.source)];
+        if (source && scope === currentRagScope()) openViewer(source);
+      };
+    });
+    const cost = data.cost_usd == null ? '' : ` · coste de respuesta: $${Number(data.cost_usd).toFixed(6)}`;
+    $('#ragStatus').textContent = `${data.sufficient ? 'Respuesta con fuentes' : 'Sin evidencia suficiente'} · ${data.examined} fuentes examinadas · ${(data.ms / 1000).toFixed(1)} s${cost}`;
+  } catch(e){
+    if (request === ragRequest) $('#ragStatus').textContent = e.message;
+  } finally {
+    if (request === ragRequest){
+      asking = false;
+      $('#btnAsk').textContent = 'Preguntar';
+      updateRagStatus();
+    }
+  }
+}
+$('#ragForm').onsubmit = e => { e.preventDefault(); askDocuments(); };
+$('#ragQuestion').onkeydown = e => {
+  if (e.key === 'Enter' && !e.shiftKey && !e.isComposing){ e.preventDefault(); askDocuments(); }
+};
+
 // ---------------- search with an image
 function searchWithImage(file){
   last = {mode:'image', file};
   $('#queryImage').classList.remove('hidden');
   $('#queryImageSrc').src = URL.createObjectURL(file);
   $('#queryImageText').textContent = `Similar to ${file.name}`;
-  $('#q').value = '';
-  run(`/search-image?type=${type}`, {method:'POST', body: file});
+  return run(`/search-image?type=${type}`, {method:'POST', body: file});
 }
 function similar(id, name){
   last = {mode:'similar', id, name};
   $('#queryImage').classList.remove('hidden');
   $('#queryImageSrc').src = `/thumb/${id}`;
   $('#queryImageText').textContent = `Similar to ${name}`;
-  $('#q').value = '';
-  run(`/similar?id=${id}&type=${type}&n=24`);
+  return run(`/similar?id=${id}&type=${type}&n=24`);
 }
 $('#btnImage').onclick = () => $('#fileInput').click();
 $('#fileInput').onchange = e => { const f = e.target.files[0]; if (f) searchWithImage(f); e.target.value=''; };
@@ -417,7 +610,8 @@ addEventListener('drop', e => {
 // ---------------- viewer
 function openViewer(r){
   opened = r;
-  $('#canvas').innerHTML = r.type === 'pdf'
+  const scope = r.rag ? `?folder=${encodeURIComponent(r.folder)}&revision=${encodeURIComponent(r.revision)}` : '';
+  $('#canvas').innerHTML = r.rag ? `<img src="/thumb/${r.id}${scope}" alt="Fuente indexada">` : r.type === 'pdf'
     ? `<iframe src="/file/${r.id}#page=${r.page}&view=FitH&toolbar=0"></iframe>`
     : `<img src="/file/${r.id}" alt="">`;
   $('#vName').textContent = r.name + (r.type === 'pdf' ? ` · page ${r.page}` : '');
@@ -425,7 +619,7 @@ function openViewer(r){
   const sn = $('#vSnippet');
   sn.classList.toggle('hidden', !r.snippet);
   if (r.snippet) sn.innerHTML = highlight(r.snippet.replace(/\s+/g,' ').slice(0,600));
-  $('#vVia').textContent = r.matched_by === 'text' ? 'Found through the text on the page'
+  $('#vVia').textContent = r.rag ? `Fuente [${r.citation}] · imagen de la versión indexada` : r.matched_by === 'text' ? 'Found through the text on the page'
     : (r.type === 'pdf' ? 'Found through how the page looks' : 'Found through what is in the image');
   $('#veil').classList.remove('hidden');
 }
@@ -433,12 +627,20 @@ function closeViewer(){ $('#veil').classList.add('hidden'); $('#canvas').innerHT
 $('#vClose').onclick = closeViewer;
 $('#veil').onclick = e => { if (e.target.id === 'veil') closeViewer(); };
 $('#vSimilar').onclick = () => { const r = opened; closeViewer(); similar(r.id, r.name + (r.type==='pdf' ? ` (p. ${r.page})` : '')); };
-$('#vOpen').onclick = () => api('/open', {method:'POST', body: JSON.stringify({id: opened.id})});
-$('#vReveal').onclick = () => api('/reveal', {method:'POST', body: JSON.stringify({id: opened.id})});
+async function sourceAction(endpoint){
+  if (!opened) return;
+  const body = {id: opened.id};
+  if (opened.rag) Object.assign(body, {folder: opened.folder, revision: opened.revision});
+  try { await api(endpoint, {method:'POST', body: JSON.stringify(body)}); }
+  catch(e){ $('#vVia').textContent = e.message; }
+}
+$('#vOpen').onclick = () => sourceAction('/open');
+$('#vReveal').onclick = () => sourceAction('/reveal');
 addEventListener('keydown', e => {
   if (e.key === 'Escape') closeViewer();
-  if (e.key === 's' && document.activeElement.id !== 'q') document.body.classList.toggle('scores');
-  if (e.key === '/' && document.activeElement.id !== 'q' && views.search.offsetParent){ e.preventDefault(); $('#q').focus(); $('#q').select(); }
+  const typing = ['q', 'ragQuestion'].includes(document.activeElement.id);
+  if (e.key === 's' && !typing) document.body.classList.toggle('scores');
+  if (e.key === '/' && !typing && views.search.offsetParent){ e.preventDefault(); $('#q').focus(); $('#q').select(); }
 });
 
 // ?q=… opens a search directly (handy for demos and screen recordings)

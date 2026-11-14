@@ -1,3 +1,4 @@
 @echo off
 cd /d "%~dp0"
-.venv\Scripts\python.exe search.py
+py -3.14 "%~dp0launch_windows.py"
+if errorlevel 1 pause

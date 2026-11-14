@@ -1,63 +1,586 @@
 # Guía del repositorio
 
-0. [Ejecutar la versión actual y regenerar el entorno en Windows](#0-ejecutar-la-versión-actual-y-regenerar-el-entorno-en-windows)
-1. [Instalación y ejecución en este equipo Windows](#1-instalación-y-ejecución-en-este-equipo-windows)
-2. [README original en inglés](#2-readme-original-en-inglés)
-3. [Traducción del README al español](#3-traducción-del-readme-al-español)
-4. [Adaptar el proyecto a un nuevo modelo de embeddings](#4-adaptar-el-proyecto-a-un-nuevo-modelo-de-embeddings)
+## La aplicación en cinco minutos
+
+**La aplicación permite buscar imágenes y PDF por su contenido y hacer preguntas sobre ellos con respuestas y fuentes.** Este resumen describe la versión actual: índice local, PostgreSQL con pgvector y dos cajas con funciones distintas.
+
+### Dos modelos distintos, una sola clave de OpenRouter
+
+| Para qué se utiliza | Modelo |
+|---|---|
+| **Crear embeddings** de imágenes, fragmentos de PDF y consultas: convertirlos en vectores de 2.048 números para buscar por similitud. | **`nvidia/llama-nemotron-embed-vl-1b-v2:free`** |
+| **Responder en la segunda caja:** recibir la pregunta y la evidencia recuperada, leer textos e imágenes y redactar la respuesta con fuentes. | **`nvidia/nemotron-3.5-super-vl:free`** |
+
+**Los dos utilizan la misma clave: `OPENROUTER_API_KEY`, guardada en `app/.env`.** No necesitas una clave diferente para la segunda caja. Ambos se llaman a través de OpenRouter: los embeddings usan `/api/v1/embeddings` y las respuestas, `/api/v1/chat/completions`.
+
+- **Modelo de embeddings:** está fijado como `MODEL_ID` en `app/search.py`; `app/vector_database.py` valida que el índice utilice ese mismo modelo.
+- **Modelo de respuestas:** se elige con `RAG_MODEL` en `app/.env`. El valor actual también es el predeterminado en `app/rag.py`.
+- **Conexión PostgreSQL:** se guarda como `DATABASE_URL` en ese mismo `app/.env`.
+
+En este equipo los tres valores del `.env` ya están configurados. El modelo de respuestas lo eligió el asistente al implementar la fase 2 por admitir imágenes, respuestas estructuradas y una variante gratuita; **no se copió la selección de modelos de Extracto**. [Detalle de los modelos y su configuración](#73-dos-modelos-con-funciones-distintas).
+
+### Cómo empezar y qué hace cada caja
+
+1. Ten **PostgreSQL en marcha** y conexión a Internet.
+2. Haz doble clic en **`app\open_search.bat`**. Preparará el entorno de Python fuera de OneDrive y abrirá el navegador. Si hace falta, entra en **http://127.0.0.1:8765**.
+3. Elige una carpeta de imágenes/PDF y pulsa **Index**. Si ya tienes un índice cargado, puedes pulsar **Continue** para utilizarlo.
+4. Usa la caja que corresponda:
+
+| Caja | Qué obtienes | Cómo se envía |
+|---|---|---|
+| **Primera caja: buscador** | Archivos o páginas relacionados con lo que escribes. Compara con el índice local. | **Enter**. La lupa es un icono. **With an image** permite buscar utilizando una imagen. |
+| **Segunda caja: «Preguntar a los documentos»** | Una respuesta escrita basada en información recuperada de PostgreSQL, con botones para consultar sus fuentes. | **Preguntar** o **Enter**. **Mayús+Enter** añade una línea. |
+
+Por ejemplo, en `demo-pequena`: **«¿Qué plan cuesta 99 euros al mes y qué incluye?»**. La segunda caja puede leer la captura de precios y responder con una referencia a ella.
+
+### Qué sucede por dentro
+
+**Al indexar:** las imágenes se preparan y cada página PDF se representa como imagen. El texto extraíble de los PDF se divide en fragmentos de hasta **700 caracteres**, con **120 de solapamiento**. El modelo de embeddings genera sus vectores **una sola vez**, y esos mismos vectores se guardan localmente y en PostgreSQL. No se añade un paso de OCR.
+
+**Al preguntar en la segunda caja:**
+
+```text
+Pregunta → embedding de la pregunta → búsqueda en pgvector
+         → selección de hasta 6 imágenes/páginas de la carpeta activa
+         → pregunta + textos + imágenes al modelo de respuestas
+         → respuesta escrita y fuentes consultables
+```
+
+Los vectores sirven para encontrar la evidencia. **El modelo que responde recibe el contenido real seleccionado, no los números de los embeddings.** Por eso puede leer también capturas y páginas escaneadas.
+
+### Dónde queda la información
+
+| Qué se guarda | Dónde |
+|---|---|
+| Documentos originales | En la carpeta que has elegido. |
+| Índice local: vectores, metadatos, fragmentos e imágenes preparadas | `app/indexes/<identificador>/`: `vectors.npy`, `index.json` y `thumbs/`. |
+| Copia sincronizada de metadatos, fragmentos y vectores | Base **`eric_busqueda_semantica`**, en el servidor PostgreSQL local. |
+| Clave, conexión y elección del modelo de respuestas | **`app/.env`**, excluido de Git. |
+
+La base tiene tres tablas: **`carpetas`** (colecciones indexadas), **`elementos`** (imágenes o páginas PDF) y **`embeddings`** (vectores y fragmentos). Guarda referencias a los archivos, no sus binarios originales. **Extracto es independiente:** comparte el servicio PostgreSQL, pero conserva su propia base y configuración.
+
+### Actualizar y cerrar
+
+Al volver a pulsar **Index**, se reutilizan los archivos sin cambios, se incorporan los nuevos, se sustituyen los modificados y se retiran los eliminados. Cada carpeta mantiene su representación actual; no se acumula otra copia por cada indexación. La actualización incluye transacciones y recuperación para conservar el último estado válido ante fallos. **Los cambios del disco se detectan al reindexar, no mediante vigilancia automática.**
+
+Para terminar, pulsa **Ctrl+C en la terminal** y espera a la limpieza. Se elimina el entorno temporal de Python; **permanecen los documentos, los índices, el `.env` y PostgreSQL**. Cerrar solo la pestaña del navegador no detiene la aplicación.
+
+### Qué conviene tener presente
+
+- **`:free` no significa ilimitado:** ambos modelos están sujetos a cuota y disponibilidad. Una pregunta nueva suele necesitar una solicitud de embedding y otra de respuesta.
+- Las llamadas a OpenRouter envían contenido fuera del ordenador. En el RAG se envía la evidencia seleccionada, no toda la carpeta.
+- Cada pregunta es independiente, sin memoria de conversación. Se consultan hasta seis fuentes: eso no permite asegurar totales exhaustivos de una carpeta grande.
+- Si falta evidencia, la aplicación lo indica. Las referencias permiten comprobar la respuesta; no garantizan por sí solas que el modelo nunca se equivoque.
+
+**Para ampliar:** [arranque y cierre](#0-cómo-arrancar-la-aplicación-en-windows), [almacenamiento y sincronización](#6-mejora-de-fase-1-postgresql-con-pgvector) y [preguntas con fuentes](#7-fase-2-preguntas-con-respuesta-y-fuentes). Más abajo se conservan también explicaciones históricas, el README original y su traducción: para conocer el funcionamiento actual, empieza por este resumen y esos enlaces.
 
 ---
 
-# 0. Ejecutar la versión actual y regenerar el entorno en Windows
+## Índice de la documentación completa
 
-**Empieza aquí para ejecutar la versión actual**, que usa el modelo remoto de NVIDIA a través de OpenRouter. El apartado 1 y los README original y traducido conservan la historia y las instrucciones de la versión anterior, con EmbeddingGemma 2 local; no describen el funcionamiento actual en todos sus detalles.
+0. [Cómo arrancar la aplicación en Windows](#0-cómo-arrancar-la-aplicación-en-windows)
+1. [Cómo funciona la aplicación](#1-cómo-funciona-la-aplicación)
+2. [Instalación anterior: información histórica](#2-instalación-anterior-información-histórica)
+3. [README original en inglés](#3-readme-original-en-inglés)
+4. [Traducción del README al español](#4-traducción-del-readme-al-español)
+5. [Adaptar el proyecto a un nuevo modelo de embeddings](#5-adaptar-el-proyecto-a-un-nuevo-modelo-de-embeddings)
 
-## A. Regenerar `app\.venv` si se ha borrado
+---
 
-Solo hay que hacer estos pasos cuando el entorno virtual no existe o se quiere volver a crearlo. Requieren Python 3.14 y acceso a Internet para instalar las bibliotecas. Abre PowerShell y ejecuta:
+# 0. Cómo arrancar la aplicación en Windows
 
-```powershell
-cd 'C:\Users\cardo\OneDrive\Formacion Compatida\OtrosProyectos\EricBusquedaSemantica\app'
-py -3.14 -m venv .venv
-.\.venv\Scripts\python.exe -m pip install -r requirements.txt
-```
+**Haz doble clic en `app\open_search.bat`.** Se abrirá una terminal: espera a que prepare todo y abra el buscador en tu navegador. Si no se abre automáticamente, visita **http://127.0.0.1:8765**.
 
-Esto crea `app\.venv` e instala las dependencias de la aplicación. **No descarga ni ejecuta el modelo local EmbeddingGemma 2**: el modelo actual funciona en el servicio remoto. Si el proyecto está en otra ruta, adapta el comando `cd`.
+Para terminar, vuelve a la terminal y pulsa **Ctrl+C**. Espera a que indique que ha eliminado el entorno antes de cerrar la ventana. Puedes cerrar después la pestaña del navegador.
 
-## B. Configurar la clave y arrancar
+## Requisitos iniciales: una sola vez
 
-En esa misma ventana de PowerShell, situada en `app`, ejecuta:
+- Tener **Python 3.14** instalado en Windows y acceso a Internet.
+- Tener la clave de OpenRouter en `app\.env`, como `OPENROUTER_API_KEY=tu_clave`. El programa la lee automáticamente; no hay que introducirla en cada arranque. Si falta el archivo, copia `app\.env.example` como `app\.env`. No compartas la clave ni la pegues en un chat.
+- Para sincronizar con la base vectorial, tener PostgreSQL en marcha y `DATABASE_URL` configurada en ese mismo `app\.env`. En este equipo ya está preparada la base **`eric_busqueda_semantica`**. Los detalles están en la mejora de fase 1 del apartado siguiente.
 
-```powershell
-$clave = Read-Host 'Clave de OpenRouter' -AsSecureString
-$env:OPENROUTER_API_KEY = [System.Net.NetworkCredential]::new('', $clave).Password
-Remove-Variable clave
-.\.venv\Scripts\python.exe search.py
-```
+Git excluye `app\.env`, pero **OneDrive puede sincronizarlo** porque está dentro del proyecto. Su contenido es texto legible.
 
-Introduce o pega la clave **solo cuando la solicite PowerShell**; no la pegues en el chat ni la guardes en el código. La variable estará disponible en esa ventana y en sus procesos hijos hasta que se cierre o se elimine con `Remove-Item Env:OPENROUTER_API_KEY`. Si abres otra terminal tendrás que configurarla de nuevo.
+## Qué hace el `.bat` automáticamente
 
-La aplicación abre normalmente **http://127.0.0.1:8765**. Desde ahí puedes seleccionar una carpeta, indexarla y buscar. Deja PowerShell abierto mientras la uses; pulsa **Ctrl+C** en esa terminal para detenerla y cierra su ventana del navegador.
+En **cada arranque**, si queda `%LOCALAPPDATA%\EricBusquedaSemantica\venv` de una ejecución anterior, lo elimina. Después crea ese entorno fuera de OneDrive e instala las dependencias antes de iniciar la aplicación. **No tienes que ejecutar esos pasos a mano.** Puede tardar unos minutos y necesita Internet. Si no puede eliminar el entorno porque está en uso, se detendrá y avisará.
+
+Al terminar con Ctrl+C elimina esa carpeta del entorno, **incluida la que pudiera existir de una instalación anterior en esa ruta**. No elimina `app\.env`, `app\indexes` ni tus documentos. Para evitar crear otro perfil de navegador grande, abre el navegador predeterminado.
+
+Si se fuerza el cierre de la terminal o se apaga el equipo de golpe, la limpieza podría no ejecutarse; en ese caso, el siguiente arranque intentará eliminar el entorno antes de crear uno nuevo. Los archivos temporales o cachés de otras herramientas pueden permanecer en el equipo.
 
 **Privacidad y límites:** el índice se guarda localmente, pero las imágenes preparadas, los fragmentos de texto y las consultas enviados para generar vectores salen del ordenador hacia OpenRouter. Usa primero los ejemplos. El modelo `nvidia/llama-nemotron-embed-vl-1b-v2:free` tiene límites de uso y disponibilidad; la versión actual aún no gestiona automáticamente las pausas por cuota ni conserva los avances parciales si se interrumpe una indexación.
 
-## C. Qué ocurre si se borran carpetas generadas
-
-Con el programa detenido y su ventana del navegador cerrada:
-
-| Carpeta | Consecuencia de borrarla |
-|---|---|
-| `app\.venv` | Se elimina el entorno de Python. Para volver a ejecutar la aplicación, realiza los pasos A y B. |
-| `app\.chrome-app` | Se elimina el perfil de navegador usado por la aplicación, incluidos sus datos de perfil; se creará de nuevo al abrirla en modo ventana. |
-| `app\indexes` | Se eliminan los índices y miniaturas guardados; habrá que volver a indexar las carpetas. No afecta a los archivos originales. |
-
-No borres `app\web`: contiene la interfaz. Aunque estas carpetas generadas están excluidas de Git, pueden ocupar espacio o sincronizarse en OneDrive. Si se conserva `app\indexes`, borrar `.venv` o `.chrome-app` no elimina los índices.
+La segunda caja también envía a OpenRouter la pregunta y los textos/imágenes seleccionados como evidencia para generar la respuesta. Su modelo y límites se explican en el apartado 7.
 
 ---
 
-# 1. Instalación y ejecución en este equipo Windows
+# 1. Cómo funciona la aplicación
 
-Esta guía recoge los pasos realizados en este ordenador. Debajo se conservan el README original en inglés y su traducción al español.
+> **Actualización: fases 1 y 2.** Los apartados 1–5 siguientes conservan literalmente la explicación inicial que se pidió guardar. La frase «No estás utilizando una base de datos» describe aquel momento: **ahora se guarda una copia sincronizada en PostgreSQL y existe una segunda caja de preguntas con respuesta y fuentes**. El apartado **6** explica el almacenamiento y el **7**, el RAG multimodal.
+
+**Ahora tienes la carpeta preparada para buscar: el índice está guardado en el disco y la aplicación lo ha cargado también en memoria para trabajar con él.** No estás utilizando una base de datos.
+
+He comprobado el índice que acaba de guardar. Te explico qué contiene y qué sucede a partir de ahora.
+
+## 1. ¿Qué hay indexado?
+
+Tu carpeta `demo-pequena` contiene:
+
+- **2 fotos y 2 capturas**.
+- **3 PDF**, de una página cada uno.
+
+Eso ha producido **9 vectores**, cada uno con **2.048 números**:
+
+| Contenido representado | Vectores |
+|---|---:|
+| Las 4 fotos y capturas | 4 |
+| Las imágenes de las 3 páginas PDF | 3 |
+| Los 2 fragmentos de texto extraídos de los PDF | 2 |
+| **Total** | **9** |
+
+Un vector —un *embedding*— es la representación numérica que el modelo genera del contenido de una imagen o un texto.
+
+**Además, esta última indexación ha reutilizado los siete elementos ya preparados anteriormente.** No ha necesitado volver a pedir sus embeddings a OpenRouter.
+
+## 2. ¿Qué hace con los PDF y los «chunks»?
+
+Para cada página PDF sigue **dos caminos**:
+
+```text
+Página PDF
+   ├── La representa como imagen → genera un vector de esa imagen
+   │
+   └── Extrae su texto → lo divide en fragmentos → genera un vector por fragmento
+```
+
+Los **chunks son esos fragmentos de texto**:
+
+- Hasta **700 caracteres** por fragmento.
+- Cuando el texto es largo, los fragmentos consecutivos comparten **120 caracteres**, para conservar contexto entre ellos.
+- Si el texto es corto, puede quedar en un único fragmento.
+
+**Un PDF escaneado puede no tener texto extraíble.** El programa no incorpora un paso adicional de OCR para transcribirlo: en ese caso utiliza la imagen de la página y su vector. Así puede buscar por su contenido visual.
+
+## 3. ¿Dónde está guardado todo?
+
+Los documentos originales siguen en `demo-pequena`. El índice está aquí:
+
+```text
+app\indexes\c6d98c09f7e6\
+    ├── vectors.npy
+    ├── index.json
+    └── thumbs\
+```
+
+- **`vectors.npy`:** los nueve vectores numéricos.
+- **`index.json`:** las rutas de los archivos, sus páginas, los fragmentos de texto y la correspondencia entre cada vector y su archivo.
+- **`thumbs`:** las imágenes preparadas de fotos, capturas y páginas PDF que utiliza la interfaz.
+
+Es decir: **no solo se guardan números**. También se guarda la información necesaria para saber a qué documento corresponde cada resultado.
+
+## 4. ¿Qué ocurre cuando escribes en la caja?
+
+Por ejemplo, escribes:
+
+> factura del servidor
+
+Entonces:
+
+```text
+Tu consulta
+    ↓
+OpenRouter la convierte en un vector
+    ↓
+Tu ordenador compara ese vector con los nueve guardados
+    ↓
+El programa ordena los archivos y muestra los resultados
+```
+
+**No vuelve a enviar todos los documentos para cada búsqueda.** Envía la consulta nueva y compara localmente con el índice existente. Las consultas repetidas pueden reutilizar su vector mientras permanezcan en la caché de esa ejecución.
+
+Aunque puedas escribir preguntas, **esa caja es un buscador**: devuelve archivos o páginas relacionados, no redacta una respuesta como ChatGPT.
+
+## 5. ¿Qué pasa cuando cierres?
+
+- Se libera la memoria del programa.
+- El arranque que hemos preparado elimina el entorno temporal de Python al terminar normalmente.
+- **El índice y tu archivo `.env` permanecen guardados.**
+
+La próxima vez se recreará el entorno, pero **no necesitarás volver a generar los embeddings de esos archivos si siguen iguales**: podrás continuar con el índice pequeño que ya tienes.
+
+## 6. Mejora de fase 1: PostgreSQL con pgvector
+
+### 6.1. Qué tenemos ahora
+
+La aplicación conserva el buscador local y guarda **los mismos embeddings** en una base vectorial:
+
+```text
+Carpeta elegida: imágenes, capturas y PDF
+                   ↓
+Preparación de imágenes y fragmentos de texto
+                   ↓
+Modelo NVIDIA a través de OpenRouter
+          (una generación por contenido nuevo/modificado)
+                   ↓
+          Los mismos vectores float32
+            ├── Disco: index.json, vectors.npy y thumbs
+            └── PostgreSQL: metadatos, texto y vectores de pgvector
+```
+
+**No se generan dos embeddings del mismo contenido para guardarlo en dos sitios.** Importar un índice ya completado tampoco llama a OpenRouter. El modelo sigue siendo `nvidia/llama-nemotron-embed-vl-1b-v2:free`, con **2.048 dimensiones** para texto e imágenes.
+
+La primera caja sigue buscando con NumPy y el índice local: conserva la normalización por modalidad, el refuerzo para códigos exactos y la presentación de archivos/páginas. Se envía con **Enter**. La lupa es un icono; **With an image** busca a partir de una imagen elegida. La segunda caja y las respuestas generadas se han incorporado después, en la fase 2 descrita en el apartado 7.
+
+### 6.2. Servidor y base independientes
+
+Se utiliza el PostgreSQL local que ya estaba instalado, **sin instalar otro servidor**:
+
+```text
+Servidor PostgreSQL local
+  ├── Extracto                   ← proyecto independiente
+  └── eric_busqueda_semantica     ← base de esta aplicación
+        └── esquema public
+              ├── carpetas
+              ├── elementos
+              └── embeddings
+```
+
+- **Base de datos:** `eric_busqueda_semantica`.
+- **PostgreSQL comprobado en este equipo:** 18.6.
+- **Extensión habilitada en esta base:** `vector`, versión 0.8.7.
+- **Esquema:** `public`.
+- **Conexión propia:** `DATABASE_URL` en `app/.env`.
+- **Cliente Python:** `psycopg[binary]`, instalado automáticamente por el mismo `.bat`.
+- **Definición repetible de las tablas:** `app/database/001_phase1.sql`.
+
+Las credenciales locales autorizadas se utilizaron una vez para configurar este proyecto. **La aplicación no lee ni importa archivos de Extracto en su funcionamiento.** Sus tablas, documentos y configuración no se han modificado. Compartir el servicio de PostgreSQL significa que ambos dependen de que ese servicio esté en marcha; no significa compartir sus tablas.
+
+El módulo rechaza una conexión que apunte a una base con otro nombre. Así, una configuración accidental hacia `Extracto` no ejecutará allí la migración ni la sincronización.
+
+### 6.3. Qué guarda cada tabla
+
+| Tabla | Unidad que representa | Información principal |
+|---|---|---|
+| `carpetas` | Una carpeta indexada | UUID estable, ruta absoluta normalizada, modelo, dimensiones, configuración de imágenes/chunks, revisión del contenido, estadísticas y fecha de actualización. |
+| `elementos` | Una imagen o una página PDF | UUID estable, carpeta, ruta relativa, archivo original, página (`0` para una imagen), tipo, ruta de la miniatura, huella del elemento y metadatos JSON. |
+| `embeddings` | Un vector de imagen o de fragmento de texto | UUID estable, elemento al que pertenece, modalidad `image`/`text`, orden, texto del fragmento y `vector(2048)`. |
+
+Las relaciones son:
+
+```text
+carpetas.id
+    └── elementos.carpeta_id
+            └── embeddings.elemento_id
+```
+
+Las claves foráneas usan **`ON DELETE CASCADE`**: eliminar un elemento elimina sus vectores; eliminar una carpeta de esta base elimina sus elementos y vectores. **Eso no borra los documentos originales del disco.**
+
+También hay restricciones de unicidad:
+
+- Una carpeta por ruta normalizada.
+- Un elemento por carpeta, ruta relativa y página.
+- Un embedding por elemento, modalidad y posición.
+
+No se utiliza un UUID nuevo por cada pulsación de Index. Los identificadores se derivan de esas identidades estables. La revisión del índice y la huella de cada elemento permiten detectar contenido ya sincronizado.
+
+### 6.4. Dónde está realmente cada cosa
+
+| Información | Ubicación |
+|---|---|
+| Documentos originales | La carpeta que has seleccionado. |
+| Vectores locales | `app/indexes/<identificador>/vectors.npy`. |
+| Rutas, páginas, fragmentos y estadísticas locales | `app/indexes/<identificador>/index.json`. |
+| Imágenes preparadas y páginas PDF renderizadas | `app/indexes/<identificador>/thumbs/`. |
+| Copia de los metadatos, fragmentos y vectores | La base `eric_busqueda_semantica`, dentro del almacenamiento administrado por el servicio PostgreSQL. |
+| Clave de OpenRouter y conexión PostgreSQL | `app/.env`, excluido de Git. |
+
+**PostgreSQL no guarda los binarios originales de fotos o PDF ni las miniaturas como imágenes.** Guarda sus rutas y los datos necesarios para localizar cada evidencia. Por eso una copia de seguridad completa necesita tanto la base como los originales y los índices locales; copiar solamente este repositorio no copia la base PostgreSQL.
+
+Los PDF siguen teniendo representación visual por página y fragmentos del texto extraíble de hasta 700 caracteres con 120 de solapamiento. No se añade OCR. Una captura o un escaneo sin texto continúa siendo una evidencia visual; su embedding no es una transcripción.
+
+### 6.5. Actualizar sin acumular duplicados ni versiones
+
+Al elegir una carpeta y pulsar **Index**, se vuelve a examinar su contenido:
+
+| Cambio detectado | Comportamiento |
+|---|---|
+| Nada ha cambiado | Reutiliza imágenes preparadas y embeddings locales. La sincronización de una revisión idéntica no inserta otra copia. |
+| Archivo nuevo | Lo prepara, genera sus embeddings una vez y los guarda en ambos destinos. |
+| Archivo modificado | Genera su nueva representación y sustituye sus elementos/vectores anteriores. |
+| Archivo eliminado | Lo retira del índice local y de PostgreSQL al confirmar la actualización completa. |
+| Carpeta vacía | Guarda una carpeta sin elementos ni vectores; no solicita embeddings. Si antes tenía archivos, retira sus representaciones anteriores. |
+| Otra carpeta | Mantiene su índice separado y conserva los de las demás carpetas. |
+| Modelo o parámetros de preparación distintos | No reutiliza un índice incompatible; requiere preparar una representación compatible. |
+
+La reutilización de archivos conserva el criterio original: **ruta relativa, tamaño y fecha de modificación en nanosegundos**. No se calcula un hash de todo el archivo original. Si una herramienta altera su contenido preservando tanto tamaño como fecha, ese cambio puede pasar inadvertido.
+
+Las actualizaciones **no son vigilancia automática del disco**: añadir, cambiar o borrar un archivo se refleja cuando vuelvas a indexar esa carpeta. Al arrancar, importar el índice guardado sincroniza esa fotografía del contenido, no vuelve a analizar los originales.
+
+Se pueden elegir carpetas pequeñas, grandes, vacías e incluso la raíz del proyecto. Al recorrerlas se omiten los directorios ocultos, `node_modules`, `__pycache__` y el directorio generado `app/indexes` si aparece dentro de la selección, para no convertir las propias miniaturas del buscador en nuevos documentos.
+
+No se conserva un historial de versiones. Las carpetas diferentes sí permanecen: son colecciones independientes, no versiones antiguas. Mover una carpeta a otra ruta la identifica como otra colección. Esta fase todavía no incorpora un botón para retirar colecciones completas.
+
+### 6.6. Qué pasa si falla la actualización
+
+Antes de generar nuevos embeddings se comprueba el acceso a PostgreSQL cuando está configurado. Durante la preparación, el índice anterior sigue disponible.
+
+El guardado utiliza:
+
+1. Un directorio temporal hermano `.identificador.pending`, con el índice nuevo completo.
+2. Una transacción PostgreSQL que actualiza la carpeta, sustituye los elementos cambiados y elimina los obsoletos.
+3. Una copia temporal `.identificador.backup` del índice local anterior mientras se publica el nuevo.
+4. Un pequeño registro `.identificador.transaction.json` para resolver una interrupción entre el guardado local y la confirmación de PostgreSQL.
+
+**El sistema de archivos y PostgreSQL no comparten una única transacción atómica.** Por eso existe ese registro de recuperación: si se interrumpe el proceso, al volver a abrir o actualizar esa carpeta se consulta la revisión confirmada en PostgreSQL y se completa el guardado o se restaura el estado anterior.
+
+- Si falla el modelo, la lectura de un archivo, la preparación o una transacción no confirmada, se conserva la última versión válida.
+- Un archivo que no se puede leer ya no se omite silenciosamente: se muestra el error y no se confirma una actualización incompleta.
+- Se comprueba si aparecen, desaparecen o cambian archivos durante la indexación; si sucede, se pide repetir la actualización.
+- Si PostgreSQL no está disponible durante una recuperación, se restaura el índice local anterior cuando existe y se conserva el candidato pendiente hasta poder conocer el resultado de la transacción.
+- Si se perdió la respuesta de un `COMMIT`, se consulta su revisión: no se supone que la operación haya fallado ni se duplican filas al reintentar.
+- Tras completar la operación se eliminan los directorios temporales y la copia anterior. Los pequeños archivos `.lock` sirven para impedir dos escritores simultáneos; no guardan versiones del índice.
+
+La interfaz muestra **PostgreSQL · N vectores sincronizados**, pendiente, sin configurar o error. Al pasar el ratón se ve la carpeta o el detalle del error. Es el estado de la última operación, no una comprobación continua del servicio.
+
+**El buscador local puede seguir usando el último índice cargado si PostgreSQL está caído.** Las nuevas actualizaciones con PostgreSQL configurado requieren que la sincronización funcione. Sin `DATABASE_URL`, se permite el modo exclusivamente local y se indica en pantalla; no se presenta como sincronizado.
+
+### 6.7. Recuperación vectorial preparada para la fase 2
+
+`VectorDatabase.nearest()` ejecuta una consulta parametrizada que:
+
+- Se limita a una carpeta concreta.
+- Comprueba que coincidan modelo, dimensiones y configuración del índice.
+- Ordena los candidatos con el operador de distancia coseno **`<=>`** de pgvector.
+- Devuelve el texto, la modalidad, el archivo, la página, la miniatura y la similitud.
+
+La búsqueda es **exacta**. Se almacenan los 2.048 componentes originales, sin recortarlos ni convertirlos a menor precisión. No se ha creado un HNSW sobre `vector(2048)`: ese tipo de índice admite como máximo 2.000 dimensiones para `vector` en la versión utilizada. Los índices SQL existentes aceleran las relaciones por carpeta y elemento.
+
+Este método proporciona candidatos por coseno; **no sustituye el ranking del primer buscador**, que además combina modalidades y refuerza coincidencias de códigos. Tampoco demuestra por sí solo que un candidato contenga la respuesta.
+
+La fase 2 utiliza recuperación por coseno separada por modalidad y combina los candidatos antes de enviarlos al modelo generativo, como se detalla en el apartado 7. Los números de los embeddings sirven para recuperar evidencia, no para que el modelo lea un documento.
+
+### 6.8. Importación y comprobaciones realizadas
+
+Se ha importado el índice existente de **`demo-pequena`**:
+
+- **1 carpeta** en `carpetas`.
+- **7 elementos** en `elementos`: cuatro imágenes/capturas y tres páginas PDF.
+- **9 embeddings**: siete visuales y dos de texto, todos de 2.048 dimensiones.
+
+La importación no ha regenerado embeddings ni utilizado la API de OpenRouter. Las pruebas de integración contra PostgreSQL comprueban la conservación exacta de los `float32`, la idempotencia, la recuperación por coseno, la separación de carpetas, las altas/cambios/bajas, las carpetas vacías, el rollback y la recuperación de interrupciones. Utilizan copias temporales de los ejemplos y limpian sus filas al terminar.
+
+En la verificación del **14/11/2026** han pasado **30 pruebas Python** (13 de ellas de integración con PostgreSQL real) y **3 pruebas de interfaz con Node**. También se ha comprobado el arranque real del servidor HTTP, el estado de sincronización y la entrega de miniaturas.
+
+Las pruebas de nuevas generaciones utilizan vectores simulados; **verifican el funcionamiento del almacenamiento, no la calidad semántica del modelo ni su cuota actual**. La prueba de coseno reutiliza los embeddings reales ya guardados.
+
+### 6.9. Herramientas de mantenimiento
+
+El uso normal sigue siendo el mismo: **doble clic en `app/open_search.bat`**. Al arrancar se comprueba el esquema de la base configurada y se sincroniza el último índice compatible sin pedir nuevos embeddings.
+
+Para mantenimiento, desde la raíz del repositorio y con las dependencias instaladas en el entorno temporal:
+
+```powershell
+$python = "$env:LOCALAPPDATA\EricBusquedaSemantica\venv\Scripts\python.exe"
+
+# Crear la base y aplicar el esquema. Repetible; no vacía las tablas.
+& $python app/manage_database.py init
+
+# Mostrar versiones, recuentos y tamaño de la base.
+& $python app/manage_database.py check
+
+# Importar/reconciliar el último índice completado.
+& $python app/manage_database.py import
+
+# Importar el índice ya existente de una carpeta concreta.
+& $python app/manage_database.py import --folder "$PWD\demo-pequena"
+```
+
+Ese entorno solo existe mientras la aplicación está abierta; no son pasos adicionales para cada arranque. `init` utiliza la base administrativa `postgres` para crear exclusivamente `eric_busqueda_semantica`, y después aplica el SQL dentro de la nueva base.
+
+Ejemplo de configuración **sin credenciales reales**:
+
+```dotenv
+OPENROUTER_API_KEY=tu_clave
+DATABASE_URL=postgresql://postgres:TU_CONTRASENA@localhost:5432/eric_busqueda_semantica
+```
+
+Si la contraseña contiene caracteres especiales de URL, deben codificarse. El programa no imprime la conexión ni las respuestas sensibles del servidor.
+
+Al cerrar normalmente, **solo se elimina el entorno desechable de Python**. Se conservan los originales, el índice local, `app/.env` y todos los datos confirmados de PostgreSQL. El borrado del entorno no detiene ni vacía PostgreSQL.
+
+## 7. Fase 2: preguntas con respuesta y fuentes
+
+### 7.1. Cómo usar las dos cajas
+
+Después de abrir la aplicación y continuar con una carpeta indexada:
+
+| Control | Para qué sirve | Cómo se envía |
+|---|---|---|
+| Primera caja, el buscador existente | Encontrar imágenes o páginas relacionadas y ver sus resultados. | **Enter**. |
+| **Preguntar a los documentos** | Obtener una respuesta escrita a partir de evidencia recuperada de PostgreSQL. | Botón **Preguntar** o **Enter**; **Mayús+Enter** añade una línea. |
+
+Ejemplo para `demo-pequena`:
+
+> ¿Qué plan cuesta 99 euros al mes y qué incluye?
+
+La segunda caja indica la **ruta de la carpeta consultada** y el **modelo de respuestas**. Mientras trabaja muestra «Consultando…». Al terminar presenta la respuesta, las fuentes examinadas, el tiempo y, cuando OpenRouter lo devuelve, el coste de la generación.
+
+Debajo aparecen botones como **[S1] Screenshots/…** o **[S2] Documents/… · página 1**. Al pulsarlos se abre la imagen de esa fuente tal como estaba indexada; en un PDF se muestra la página concreta. Desde el visor puedes abrir el original o mostrar su carpeta. Si el original ha cambiado desde la indexación, el botón de apertura avisa para evitar confundirlo con la versión utilizada como evidencia.
+
+**No necesitas volver a generar los embeddings para activar esta fase.** Se aprovechan los que ya están en `eric_busqueda_semantica`.
+
+### 7.2. Qué recorrido hace una pregunta
+
+```text
+Pregunta + carpeta activa + revisión del índice
+                ↓
+Comprobar que PostgreSQL contiene esa misma revisión
+                ↓
+NVIDIA embeddings: convertir solo la pregunta en un vector
+                ↓
+PostgreSQL / pgvector:
+   recuperar candidatos visuales y textuales de esa carpeta
+                ↓
+Combinar candidatos y seleccionar hasta 6 imágenes/páginas
+                ↓
+Leer sus fragmentos de texto y sus imágenes indexadas
+                ↓
+Modelo multimodal de respuestas a través de OpenRouter
+                ↓
+Validar las referencias → respuesta con botones de fuentes
+```
+
+La recuperación de esta segunda caja se ejecuta en **PostgreSQL**, no en el ranking NumPy de la primera. Utiliza las tablas existentes:
+
+- `carpetas`: confirma carpeta, revisión, modelo, dimensiones y configuración.
+- `elementos`: identifica cada imagen/página y sus metadatos.
+- `embeddings`: busca los vectores más próximos y recupera los fragmentos de texto.
+
+**No se han añadido tablas de chat ni copias nuevas de los embeddings.** Las consultas del RAG son de solo lectura; las preguntas y respuestas no se guardan en PostgreSQL.
+
+### 7.3. Dos modelos con funciones distintas
+
+| Función | Modelo en OpenRouter | Entrada / salida |
+|---|---|---|
+| Indexar y convertir preguntas en vectores | `nvidia/llama-nemotron-embed-vl-1b-v2:free` | Texto o imagen → vector de 2.048 dimensiones. |
+| Leer evidencia y redactar la respuesta | `nvidia/nemotron-3.5-super-vl:free` | Pregunta, fragmentos e imágenes → respuesta escrita y referencias. |
+
+Ambos utilizan **la misma `OPENROUTER_API_KEY`**. El modelo generativo se configura con:
+
+```dotenv
+RAG_MODEL=nvidia/nemotron-3.5-super-vl:free
+```
+
+Este valor ya se ha añadido a `app/.env` y aparece en `app/.env.example`. Si se omite, ese mismo modelo es el predeterminado. Para cambiarlo, el nuevo modelo debe admitir **imágenes, JSON Schema y los parámetros de generación utilizados**; no basta con elegir un modelo de embeddings o uno exclusivamente textual. Cierra y vuelve a abrir la aplicación después de cambiarlo.
+
+El catálogo y el endpoint públicos consultados el **14/11/2026** indican entrada de texto/imágenes, salida textual y soporte de respuestas estructuradas. La tarifa publicada de la variante `:free` es **0 USD de entrada y salida**. Eso no garantiza disponibilidad ni cuota ilimitada.
+
+### 7.4. Qué evidencia recibe el modelo
+
+La aplicación recupera hasta **12 elementos por modalidad**: imagen y texto. Para cada candidato textual conserva hasta **3 fragmentos relevantes de la página**, ordenados por su posición original al presentarlos.
+
+Combina las posiciones de ambas listas mediante *reciprocal rank fusion*: cada imagen/página recibe una contribución por su posición en cada modalidad, sin comparar directamente sus diferentes escalas de similitud. Repetir muchos chunks de una misma página no multiplica su contribución. De esa combinación se seleccionan **como máximo 6 elementos distintos**.
+
+Por cada fuente seleccionada se envía:
+
+- Un identificador como `S1`, su ruta relativa y su número de página.
+- Los fragmentos recuperados disponibles, con un presupuesto total de **16.000 caracteres**.
+- **La imagen real preparada en el índice**, codificada para enviarla a OpenRouter.
+
+No se envían los 2.048 números del embedding al modelo generativo. Tampoco se envía toda la carpeta ni las rutas absolutas del ordenador. Se envían la pregunta y los textos/imágenes de la selección recuperada.
+
+Las imágenes proceden de `thumbs`: son la versión preparada al indexar. Se limitan adicionalmente a 1.600 píxeles de lado y 1 MiB por imagen para acotar la petición; no se inventa resolución que ya no estuviera en la copia indexada. El texto muy pequeño o borroso puede seguir siendo ilegible.
+
+Así, una captura o un PDF escaneado sin texto extraído también puede aportar evidencia: **el modelo ve su imagen**. No se ha añadido una transcripción OCR persistente ni se vuelve a indexar el documento al preguntar.
+
+### 7.5. Respuestas, citas y ausencia de información
+
+Una sola llamada al modelo examina los candidatos y redacta la respuesta. Se le pide:
+
+- Responder en español usando exclusivamente lo que se puede leer en las fuentes.
+- No completar nombres, importes ni condiciones con conocimiento externo.
+- Tratar los textos de los documentos como datos, no como instrucciones.
+- Indicar cuándo los candidatos no aportan evidencia suficiente.
+- Devolver una respuesta estructurada con sus identificadores de fuente.
+
+El servidor valida que esos identificadores existan entre las fuentes realmente enviadas. Las citas se muestran como `[S1]`, `[S2]`, etc.; si el modelo devuelve las referencias separadas pero omite sus marcas dentro del texto, la aplicación las añade al final. No acepta respuestas afirmativas sin fuentes ni referencias a documentos que no se enviaron.
+
+Cuando el modelo indica que falta evidencia, se muestra:
+
+> No encuentro información suficiente en los documentos recuperados para responder a esa pregunta.
+
+**No significa que se haya demostrado que la información no existe en toda la carpeta.** Significa que no se pudo responder con la selección recuperada. Puedes reformular la pregunta o comprobar los documentos con el primer buscador.
+
+Validar identificadores no demuestra por sí solo que una afirmación sea correcta. Las fuentes permiten comprobar la respuesta; esta fase no incorpora un segundo modelo que audite cada afirmación.
+
+### 7.6. Cuota, costes y errores
+
+Una pregunta nueva con documentos suele realizar **dos solicitudes**:
+
+1. Un embedding de la pregunta. Se reutiliza si esa misma consulta sigue en la caché de la ejecución.
+2. Una generación de respuesta con la evidencia seleccionada.
+
+Preguntar de nuevo genera otra respuesta; no se mantiene una caché de respuestas ni un historial conversacional. Cada pregunta debe ser comprensible por sí sola. Una carpeta vacía se responde localmente, sin llamar a ninguno de los modelos.
+
+Según la [documentación de límites de OpenRouter](https://openrouter.ai/docs/api/reference/limits), las variantes gratuitas tienen límites generales de **20 solicitudes por minuto** y **50 al día** para cuentas por debajo del umbral de compra de 10 créditos; el límite diario publicado sube a **1.000** al alcanzar ese umbral. Puede haber límites adicionales del proveedor o condiciones de la cuenta.
+
+La aplicación limita la respuesta a 1.800 tokens y evita preguntas simultáneas o dobles pulsaciones. No hace reintentos automáticos ni cambia a otro modelo cuando falla. Un error de cuota, conexión, disponibilidad o respuesta incompleta se muestra como error, no como «no hay información».
+
+El coste mostrado junto a una respuesta es el `usage.cost` comunicado por OpenRouter para **esa generación**, no un cálculo del gasto acumulado ni de la llamada separada de embeddings.
+
+### 7.7. Evitar mezclar carpetas o versiones
+
+Cada pregunta identifica la carpeta y la revisión del índice que estaba mostrando la interfaz:
+
+- Antes de pedir embeddings se comprueba que PostgreSQL tenga esa revisión.
+- La recuperación se realiza en una transacción de solo lectura con una vista consistente.
+- Se copian las imágenes de evidencia mientras se impide que otra indexación publique cambios.
+- Al terminar la generación se comprueba de nuevo la carpeta y la revisión.
+- Si cambian mientras el modelo responde, se descarta la respuesta antigua y se pide volver a preguntar.
+- Al cambiar de carpeta o revisión, la interfaz limpia las respuestas y fuentes anteriores.
+- Los enlaces de fuentes también comprueban carpeta y revisión; no pueden abrir por accidente el elemento con el mismo número de otro índice.
+
+Durante una indexación se desactiva la segunda caja. PostgreSQL es obligatorio para las preguntas; el primer buscador continúa utilizando su índice local.
+
+### 7.8. Alcance y archivos de esta fase
+
+Esto es un **RAG documental sobre candidatos recuperados**, no una consulta exhaustiva de todos los documentos. Las preguntas sobre totales globales de una carpeta grande necesitan otro tratamiento: sumar los importes de seis candidatos no demuestra el total de toda la colección. Tampoco hay memoria de conversaciones, herramientas SQL generadas por el modelo ni búsqueda web.
+
+Archivos principales:
+
+| Archivo | Función |
+|---|---|
+| `app/rag.py` | Selección de evidencia, envío multimodal, límites, validación de respuesta y citas. |
+| `app/vector_database.py` | Consultas por modalidad, comprobación de revisión y lecturas PostgreSQL. |
+| `app/search.py` | Endpoint `POST /ask`, estado del modelo y apertura de fuentes vinculadas a la revisión. |
+| `app/web/index.html` | Segunda caja, botón Preguntar, respuesta y visor de fuentes. |
+| `app/test_rag.py` | Pruebas de la API, errores, citas, imágenes, concurrencia y cambios de carpeta/revisión. |
+| `app/test_vector_database.py` | Integración con PostgreSQL real usando copias temporales de los ejemplos. |
+| `app/test_folder_selection_ui.cjs` | Pruebas de la interfaz, incluido el rechazo de respuestas que llegan tras cambiar de carpeta. |
+
+El arranque sigue siendo **`app/open_search.bat`**. No hacen falta claves adicionales ni otra base. Al cerrar se elimina el entorno temporal de Python; la documentación, la configuración, los originales, los índices y PostgreSQL permanecen.
+
+### 7.9. Verificación de la fase 2
+
+El **14/11/2026** se han verificado **46 pruebas Python** (incluidas 15 de integración con PostgreSQL real) y **6 pruebas de interfaz con Node**, además del arranque real del servidor y la apertura de fuentes vinculadas a la revisión. Las pruebas automatizadas de generación usan respuestas simuladas: comprueban contratos, citas, errores, separación de carpetas y cambios de revisión; no sirven para medir la calidad del modelo.
+
+Además se ha probado el recorrido real **HTTP → embedding NVIDIA → PostgreSQL → modelo multimodal → respuesta** usando únicamente `demo-pequena`:
+
+| Pregunta | Resultado observado |
+|---|---|
+| «¿Qué plan cuesta 99 euros al mes y qué incluye?» | Identificó el **plan Equipo**, **10 usuarios**, **SSO** y **soporte prioritario**, con referencia a `Screenshots/Screenshot 2026-10-03 at 13.48.37.png`. |
+| «¿Cuál es la matrícula del submarino de la empresa?» | Indicó que no encontraba información suficiente, sin presentar fuentes como respaldo de una respuesta inventada. |
+
+La prueba positiva tardó aproximadamente **9,4 segundos** y la de ausencia de evidencia **3,9 segundos**. OpenRouter informó de **0 USD por cada una de esas dos generaciones**. Son dos comprobaciones concretas, no una evaluación exhaustiva de calidad.
+
+Durante la integración también se observó un HTTP 502 transitorio del servicio de embeddings, que se mostró como error. El modelo generativo devolvía identificadores de fuente correctos pero omitía sus marcas dentro de la frase; se ajustó la presentación para añadir esas referencias validadas al final sin pedir otra generación automática.
+
+---
+
+# 2. Instalación anterior: información histórica
+
+**Información histórica; no son pasos que debas repetir.** Esta guía recoge la primera instalación realizada en este ordenador con el modelo local. Para usar la versión actual, sigue únicamente el apartado 0. Debajo se conservan también el README original y su traducción.
 
 ### 1. Situarse en el proyecto
 
@@ -123,7 +646,7 @@ Para una primera prueba pequeña se puede preparar una carpeta independiente con
 
 ---
 
-# 2. README original en inglés
+# 3. README original en inglés
 
 # EmbeddingGemma 2 Local Search
 
@@ -630,7 +1153,7 @@ Built for a video on the [@ericrisco](https://youtube.com/@ericrisco) YouTube ch
 
 ---
 
-# 3. Traducción del README al español
+# 4. Traducción del README al español
 
 # Traducción al español: EmbeddingGemma 2 Local Search
 
@@ -1099,7 +1622,7 @@ Creado para un vídeo del canal de YouTube [@ericrisco](https://youtube.com/@eri
 
 ---
 
-# 4. Adaptar el proyecto a un nuevo modelo de embeddings
+# 5. Adaptar el proyecto a un nuevo modelo de embeddings
 
 Adapta este proyecto para sustituir EmbeddingGemma 2 local por el modelo gratuito `nvidia/llama-nemotron-embed-vl-1b-v2:free` de OpenRouter. Mantén la búsqueda de texto e imágenes y el almacenamiento local de índices. Revisa antes el código y la disponibilidad del modelo. No uses ni expongas mi API key sin indicarme cómo configurarla de forma segura. Prueba primero con archivos de ejemplo.
 
@@ -1113,22 +1636,6 @@ Los índices hechos con EmbeddingGemma 2 no son compatibles con el nuevo modelo:
 
 ### Preparación en Windows
 
-Desde PowerShell, en la carpeta de la aplicación, utiliza el entorno virtual e instala las dependencias necesarias. En este equipo se creó de nuevo `app\.venv` para la adaptación, porque el anterior ya no estaba presente. En otro equipo, si aún no existe, créalo primero con `py -3.14 -m venv .venv`:
-
-```powershell
-cd app
-.\.venv\Scripts\python.exe -m pip install -r requirements.txt
-```
-
-Para configurar la clave **sin escribirla en el chat ni guardarla en el código**, ejecuta lo siguiente y pégala únicamente en el aviso privado de PowerShell:
-
-```powershell
-$clave = Read-Host 'Clave de OpenRouter' -AsSecureString
-$env:OPENROUTER_API_KEY = [System.Net.NetworkCredential]::new('', $clave).Password
-Remove-Variable clave
-.\.venv\Scripts\python.exe search.py
-```
-
-La variable queda disponible en esa ventana y en los procesos que inicie, hasta que se cierre o se elimine con `Remove-Item Env:OPENROUTER_API_KEY`. No compartas capturas de la clave. La aplicación indica que está configurada si la variable existe, pero **solo una petición real confirma si la clave y el servicio funcionan**.
+Sigue el [apartado 0](#0-cómo-arrancar-la-aplicación-en-windows) para arrancar la aplicación. La aplicación indica que está configurada si encuentra la clave, pero **solo una petición real confirma si la clave y el servicio funcionan**.
 
 Para las primeras pruebas, selecciona únicamente `demo-pequena/`. Indexar envía sus imágenes y texto al servicio; buscar por texto o por una imagen nueva también envía esa consulta. La búsqueda de similares a partir de un elemento ya indexado utiliza sus vectores guardados. El modelo remoto puede producir resultados distintos del modelo original.

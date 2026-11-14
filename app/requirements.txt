@@ -1,4 +1,6 @@
 numpy
+python-dotenv
+psycopg[binary]>=3.2,<4
 pillow
 pillow-heif
 pymupdf

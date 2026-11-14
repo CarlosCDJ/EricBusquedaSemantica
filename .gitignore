@@ -1,4 +1,7 @@
 # environment and model cache
+.env
+.env.*
+!.env.example
 app/.venv/
 app/.cache-hf/
 app/.chrome-app/

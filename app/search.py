@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Semantic search over photos and PDFs, using OpenRouter for embeddings.
+"""Semantic search and multimodal RAG over photos and PDFs using OpenRouter.
 
 Indexes remain on this computer, but images, PDF text and queries sent for
 embedding leave it. An internet connection and OPENROUTER_API_KEY are required.
@@ -31,7 +31,13 @@ from urllib.parse import parse_qs, urlparse
 from urllib.error import HTTPError, URLError
 from urllib.request import Request, urlopen
 
+from dotenv import dotenv_values
+from index_storage import IndexStorage
+from vector_database import DatabaseError, VectorDatabase, revision
+from rag import AnswerModel, RagError, RagService
+
 HERE = Path(__file__).resolve().parent
+ENV_FILE = HERE / ".env"
 INDEXES = HERE / "indexes"
 WEB = HERE / "web"
 MODEL_ID = "nvidia/llama-nemotron-embed-vl-1b-v2:free"
@@ -54,9 +60,10 @@ class Model:
     """Generate normalized vectors remotely, keeping the original model interface."""
 
     def __init__(self) -> None:
-        self._key = os.environ.get("OPENROUTER_API_KEY", "").strip()
+        file_key = dotenv_values(ENV_FILE).get("OPENROUTER_API_KEY")
+        self._key = (file_key or os.environ.get("OPENROUTER_API_KEY", "")).strip()
         self.status = "ready" if self._key else "error"
-        self.error = "" if self._key else "Set OPENROUTER_API_KEY and restart the application."
+        self.error = "" if self._key else "Add OPENROUTER_API_KEY to app/.env and restart the application."
         self.device = "OpenRouter"
         self.load_seconds = 0.0
         self._lock = threading.Lock()
@@ -120,6 +127,19 @@ def index_dir(folder: Path) -> Path:
     return INDEXES / hashlib.sha1(str(folder).encode()).hexdigest()[:12]
 
 
+def selected_folder(value) -> Path:
+    """Validate an explicit selection; never interpret missing input as the cwd."""
+    if not isinstance(value, str) or not value.strip():
+        raise ValueError("Selecciona una carpeta antes de pulsar Index.")
+    folder = Path(value).expanduser()
+    if not folder.is_absolute():
+        raise ValueError("Introduce la ruta completa de la carpeta que quieres indexar.")
+    folder = folder.resolve()
+    if not folder.is_dir():
+        raise ValueError("La carpeta seleccionada no existe.")
+    return folder
+
+
 def chunk_text(text: str) -> list[str]:
     text = re.sub(r"[ \t]+", " ", text)
     text = re.sub(r"\n{2,}", "\n", text).strip()
@@ -139,8 +159,12 @@ def is_screenshot(name: str) -> bool:
 def find_files(folder: Path) -> list[Path]:
     """Images and PDFs under folder, skipping hidden files and folders (.git, .venv…) and SKIP_DIRS."""
     found = []
-    for root, dirs, names in os.walk(folder):
-        dirs[:] = [n for n in dirs if not n.startswith(".") and n not in SKIP_DIRS]
+    def failed(error):
+        raise error  # An unreadable subtree must not look like deleted documents.
+
+    for root, dirs, names in os.walk(folder, onerror=failed):
+        dirs[:] = [n for n in dirs if not n.startswith(".") and n not in SKIP_DIRS
+                   and (Path(root) / n).resolve() != INDEXES.resolve()]
         found += [Path(root, n) for n in names
                   if not n.startswith(".") and Path(n).suffix.lower() in IMAGE_EXT | PDF_EXT]
     return sorted(found)
@@ -169,7 +193,11 @@ class Index:
     rendered PDF page) and, for PDF pages, one per text chunk.
     """
 
-    def __init__(self) -> None:
+    def __init__(self, database=None) -> None:
+        self.database = database
+        self.database_config_error = ""
+        self.database_status = {"state": "pending" if database else "disabled"}
+        self.lock = threading.RLock()
         self.folder: Path | None = None
         self.dir: Path | None = None
         self.items: list[dict] = []
@@ -177,6 +205,7 @@ class Index:
         self.folded: list[str] = []  # fold() of each row's text, for exact code matching
         self.vectors = None
         self.stats: dict = {}
+        self.revision = ""
         self.progress: dict = {"active": False}
 
     # ---------------------------------------------------------- load
@@ -190,11 +219,31 @@ class Index:
         data = json.loads((d / "index.json").read_text(encoding="utf-8"))
         if data.get("settings") != settings():
             return False  # Never search an index made with another model or settings.
-        self.folder, self.dir = folder, d
-        self.items, self.rows = data["items"], data["rows"]
-        self.folded = [fold(r.get("text", "")) for r in self.rows]
-        self.stats = data.get("stats", {})
-        self.vectors = np.load(d / "vectors.npy")
+        vectors = np.load(d / "vectors.npy", allow_pickle=False)
+        if vectors.ndim != 2 or len(vectors) != len(data["rows"]):
+            raise ValueError("El índice local tiene filas y vectores incompatibles.")
+        with self.lock:
+            self.folder, self.dir = folder, d
+            self.items, self.rows = data["items"], data["rows"]
+            self.folded = [fold(r.get("text", "")) for r in self.rows]
+            self.stats = data.get("stats", {})
+            self.vectors = vectors
+            self.revision = revision(data, vectors)
+        return True
+
+    def sync_existing(self, folder):
+        """Recover/import a completed index without calling the embedding model."""
+        import numpy as np
+
+        storage = IndexStorage(index_dir(folder))
+        with storage.lock(), self.lock:
+            storage.recover(self.database)
+            if not self.load(folder):
+                return False
+            if self.database:
+                data = json.loads((self.dir / "index.json").read_text(encoding="utf-8"))
+                result = self.database.sync(data, np.load(self.dir / "vectors.npy", allow_pickle=False), self.dir)
+                self.database_status = {"state": "synced", "folder": str(folder), **result}
         return True
 
     @staticmethod
@@ -224,11 +273,30 @@ class Index:
     def summary(self) -> dict | None:
         if self.folder is None:
             return None
-        return {"folder": str(self.folder), "name": self.folder.name, "stats": self.stats}
+        return {"folder": str(self.folder), "name": self.folder.name, "stats": self.stats,
+                "revision": self.revision}
 
     # ---------------------------------------------------------- build
 
     def build(self, folder: Path, model: Model) -> None:
+        storage = IndexStorage(index_dir(folder))
+        self.progress = {"active": True, "phase": "Checking storage", "folder": str(folder)}
+        try:
+            with storage.lock():
+                if self.database_config_error:
+                    raise DatabaseError(self.database_config_error)
+                with self.lock:
+                    storage.recover(self.database)
+                if self.database:
+                    self.database.current_revision(folder)  # Fail before spending embedding quota.
+                self._build(folder, model, storage)
+        except Exception as e:
+            traceback.print_exc()
+            if self.database:
+                self.database_status = {"state": "error", "error": str(e)}
+            self.progress.update(active=False, phase="Error", error=f"{type(e).__name__}: {e}")
+
+    def _build(self, folder: Path, model: Model, storage: IndexStorage) -> None:
         import numpy as np
         import pymupdf
         from PIL import Image, ImageOps
@@ -243,17 +311,17 @@ class Index:
         t0 = time.perf_counter()
         p = self.progress = {
             "active": True, "phase": "Finding files", "done": 0, "total": 0, "current": "",
+            "folder": str(folder), "files": 0,
             "images": 0, "pdfs": 0, "pages": 0, "started": time.time(), "error": "",
         }
         try:
             d = index_dir(folder)
             old = self.previous(d)
-            # New thumbnails go to a separate folder, swapped in at the end: the old
-            # ones are still needed to copy the thumbnails of unchanged files.
-            thumbs = d / "thumbs.new"
-            shutil.rmtree(thumbs, ignore_errors=True)
-            thumbs.mkdir(parents=True)
+            staged = storage.prepare()
+            thumbs = staged / "thumbs"
             files = find_files(folder)
+            stamps = {f: (f.stat().st_size, f.stat().st_mtime_ns) for f in files}
+            p["files"] = len(files)
             images = [f for f in files if f.suffix.lower() in IMAGE_EXT]
             pdfs = [f for f in files if f.suffix.lower() in PDF_EXT]
             total_pages = 0
@@ -276,8 +344,8 @@ class Index:
                 return str(f.relative_to(folder))
 
             def stamp(f: Path) -> dict:
-                st = f.stat()
-                return {"size": st.st_size, "mtime": st.st_mtime_ns}
+                size, mtime = stamps[f]
+                return {"size": size, "mtime": mtime}
 
             def reuse(f: Path, s: dict) -> int:
                 """Takes the items of an unchanged file from the previous index. Returns how many."""
@@ -307,9 +375,8 @@ class Index:
                         width, height = im.size
                         im.thumbnail((IMAGE_SIDE, IMAGE_SIDE))
                         im.save(copy, "JPEG", quality=86)
-                except Exception as e:
-                    print(f"skipping {f}: {e}", file=sys.stderr)
-                    continue
+                except Exception:
+                    raise RuntimeError(f"No se pudo preparar la imagen: {rel(f)}. Se conserva el índice anterior.") from None
                 items.append({"type": "screenshot" if is_screenshot(f.name) else "photo",
                               "path": str(f), "rel": rel(f), "name": f.name,
                               "thumb": copy.name, "width": width, "height": height, **s})
@@ -326,11 +393,12 @@ class Index:
                     continue
                 try:
                     doc = pymupdf.open(f)
-                except Exception as e:
-                    print(f"skipping {f}: {e}", file=sys.stderr)
-                    continue
+                except Exception:
+                    raise RuntimeError(f"No se pudo abrir el PDF: {rel(f)}. Se conserva el índice anterior.") from None
                 p["pdfs"] += 1
                 with doc:
+                    if doc.needs_pass:
+                        raise RuntimeError(f"El PDF necesita contraseña: {rel(f)}. Se conserva el índice anterior.")
                     for n, page in enumerate(doc, start=1):
                         k = len(items)
                         copy = thumbs / f"{k:05d}.jpg"
@@ -369,7 +437,7 @@ class Index:
             if reused_vectors:
                 blocks.append(np.array(reused_vectors))
                 rows += reused_rows
-            vectors = np.vstack(blocks).astype("float32")
+            vectors = np.vstack(blocks).astype("float32") if blocks else np.empty((0, 0), dtype="float32")
             peak = peak_ram_bytes()
             stats = {
                 "date": time.strftime("%Y-%m-%d %H:%M"),
@@ -383,19 +451,36 @@ class Index:
                 "peak_ram_gb": round(peak / 1e9, 1) if peak else None,
                 "machine": machine(),
             }
-            shutil.rmtree(d / "thumbs", ignore_errors=True)
-            thumbs.rename(d / "thumbs")
-            np.save(d / "vectors.npy", vectors)
-            (d / "index.json").write_text(json.dumps(
-                {"folder": str(folder), "settings": settings(), "items": items, "rows": rows, "stats": stats},
-                ensure_ascii=False), encoding="utf-8")
-            (INDEXES / "last.txt").write_text(str(folder), encoding="utf-8")
-            self.load(folder)
+            if files != find_files(folder) or any(
+                (f.stat().st_size, f.stat().st_mtime_ns) != stamps[f] for f in files
+            ):
+                raise RuntimeError("La carpeta cambió durante la indexación. Repite la actualización.")
+            data = {"folder": str(folder), "settings": settings(), "items": items, "rows": rows, "stats": stats}
+            data["revision"] = revision(data, vectors)
+            p["phase"] = "Saving local index and PostgreSQL" if self.database else "Saving local index"
+            np.save(staged / "vectors.npy", vectors)
+            (staged / "index.json").write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
+            with self.lock:
+                result = storage.publish(data, vectors, self.database)
+                self.load(folder)
+                if result:
+                    self.database_status = {"state": "synced", "folder": str(folder), **result}
+            try:
+                last = INDEXES / "last.txt"
+                last.with_suffix(".tmp").write_text(str(folder), encoding="utf-8")
+                last.with_suffix(".tmp").replace(last)
+            except OSError:
+                print("Índice guardado; no se pudo recordar la última carpeta.", file=sys.stderr)
             p.update(phase="Done", active=False, current="", done=p["total"])
             print(json.dumps(stats, ensure_ascii=False, indent=1))
         except Exception as e:
             traceback.print_exc()
+            if self.database:
+                self.database_status = {"state": "error", "error": str(e)}
             p.update(active=False, phase="Error", error=f"{type(e).__name__}: {e}")
+        finally:
+            if not storage.journal.exists():
+                shutil.rmtree(storage.pending, ignore_errors=True)
 
     # ---------------------------------------------------------- search
 
@@ -411,6 +496,8 @@ class Index:
         """
         import numpy as np
 
+        if not self.rows:
+            return []
         sims = self.vectors @ q.reshape(-1)
         is_text = np.array([r["kind"] == "text" for r in self.rows])
         z = np.empty_like(sims)
@@ -517,31 +604,33 @@ class NoDialog(Exception):
 
 
 def pick_folder() -> str | None:
-    """Native folder picker (macOS: Finder; elsewhere: tkinter)."""
+    """Native folder picker. Tk must run on a main thread, not an HTTP worker."""
     if sys.platform == "darwin":
         r = subprocess.run(
             ["osascript", "-e", 'POSIX path of (choose folder with prompt "Choose the folder to index")'],
             capture_output=True, text=True,
         )
-        return r.stdout.strip().rstrip("/") or None
+        return r.stdout.strip() or None
     try:
-        import tkinter
-        from tkinter import filedialog
-
-        root = tkinter.Tk()
-        root.withdraw()
-        root.attributes("-topmost", True)
-        path = filedialog.askdirectory(title="Choose the folder to index")
-        root.destroy()
-        return path or None
-    except Exception as e:
+        r = subprocess.run(
+            [sys.executable, "-X", "utf8", str(HERE / "folder_picker.py")],
+            capture_output=True, text=True, encoding="utf-8", check=True,
+            creationflags=subprocess.CREATE_NO_WINDOW if sys.platform == "win32" else 0,
+        )
+        folder = json.loads(r.stdout)
+        if folder is not None and not isinstance(folder, str):
+            raise ValueError("Invalid folder picker response")
+        return folder
+    except (OSError, subprocess.CalledProcessError, ValueError) as e:
         raise NoDialog(str(e))
 
 
 # ------------------------------------------------------------------ HTTP server
 
 
-def make_handler(model: Model, index: Index):
+def make_handler(model: Model, index: Index, rag=None):
+    index_start_lock = threading.Lock()
+
     class Handler(BaseHTTPRequestHandler):
         def log_message(self, *a):
             pass
@@ -551,6 +640,7 @@ def make_handler(model: Model, index: Index):
             self.send_response(code)
             self.send_header("Content-Type", "application/json; charset=utf-8")
             self.send_header("Content-Length", str(len(body)))
+            self.send_header("Cache-Control", "no-store")
             self.end_headers()
             self.wfile.write(body)
 
@@ -559,12 +649,20 @@ def make_handler(model: Model, index: Index):
             self.send_response(200)
             self.send_header("Content-Type", content_type)
             self.send_header("Content-Length", str(len(body)))
-            self.send_header("Cache-Control", "max-age=3600")
+            self.send_header("Cache-Control", "no-store" if path == WEB / "index.html" else "max-age=3600")
             self.end_headers()
             self.wfile.write(body)
 
         def _body(self) -> bytes:
             return self.rfile.read(int(self.headers.get("Content-Length", 0)))
+
+        def _source_scope(self, data):
+            if "revision" in data or "folder" in data:
+                if data.get("revision") != index.revision or data.get("folder") != str(index.folder):
+                    raise RagError("Esta fuente pertenece a otra revisión o carpeta. Vuelve a preguntar.", 409)
+                disk_revision = IndexStorage._revision(index.dir)
+                if disk_revision and disk_revision != index.revision:
+                    raise RagError("Otra ejecución ha actualizado esta carpeta. Vuelve a cargar su índice.", 409)
 
         def _can_search(self) -> bool:
             if not model.ready():
@@ -591,6 +689,10 @@ def make_handler(model: Model, index: Index):
             return False
 
         def do_GET(self):
+            with index.lock:
+                return self._get()
+
+        def _get(self):
             if not self._local():
                 return
             u = urlparse(self.path)
@@ -605,11 +707,21 @@ def make_handler(model: Model, index: Index):
                     return self._json({
                         "model": model.status, "model_error": model.error, "device": model.device,
                         "online": online(), "index": index.summary(), "progress": pr,
+                        "database": index.database_status,
+                        "rag": rag.answer_model.status() if rag else None,
                     })
                 if u.path.startswith("/thumb/"):
+                    if "revision" in q or "folder" in q:
+                        if index.dir is None:
+                            raise RagError("No hay una carpeta indexada cargada.", 409)
+                        with IndexStorage(index.dir).lock():
+                            self._source_scope(q)
+                            it = index.items[int(u.path.rsplit("/", 1)[1])]
+                            return self._file(index.dir / "thumbs" / it["thumb"], "image/jpeg")
                     it = index.items[int(u.path.rsplit("/", 1)[1])]
                     return self._file(index.dir / "thumbs" / it["thumb"], "image/jpeg")
                 if u.path.startswith("/file/"):
+                    self._source_scope(q)
                     it = index.items[int(u.path.rsplit("/", 1)[1])]
                     if it["type"] == "pdf":
                         return self._file(Path(it["path"]), "application/pdf")
@@ -617,6 +729,8 @@ def make_handler(model: Model, index: Index):
                 if u.path == "/search":
                     if not self._can_search():
                         return
+                    if not index.rows:
+                        return self._json({"ms": 0, "results": []})
                     t0 = time.perf_counter()
                     v = model.embed_query(q.get("q", ""))
                     res = index.rank(v, int(q.get("n", 24)), q.get("type", "all"), text=q.get("q", ""))
@@ -631,6 +745,8 @@ def make_handler(model: Model, index: Index):
                 self._json({"error": "not found"}, 404)
             except (KeyError, IndexError, ValueError) as e:
                 self._json({"error": str(e)}, 400)
+            except RagError as e:
+                self._json({"error": str(e)}, e.status)
             except RuntimeError as e:
                 self._json({"error": str(e)}, 503)
 
@@ -639,25 +755,45 @@ def make_handler(model: Model, index: Index):
                 return
             u = urlparse(self.path)
             try:
+                if u.path == "/ask":
+                    if rag is None:
+                        raise RagError("El servicio de preguntas no está configurado.")
+                    if int(self.headers.get("Content-Length", 0)) > 16384:
+                        raise RagError("La pregunta supera el tamaño permitido.", 413)
+                    data = json.loads(self._body() or b"{}")
+                    if not isinstance(data, dict):
+                        raise RagError("La pregunta debe enviarse como un objeto JSON.", 400)
+                    return self._json(rag.ask(data.get("question"), data.get("folder"), data.get("revision")))
                 if u.path == "/pick-folder":
                     try:
                         return self._json({"folder": pick_folder()})
                     except NoDialog:
                         return self._json({"manual": True})
+                if u.path == "/folder-info":
+                    data = json.loads(self._body() or b"{}")
+                    folder = selected_folder(data.get("folder"))
+                    files = find_files(folder)
+                    return self._json({
+                        "folder": str(folder), "name": folder.name or str(folder), "files": len(files),
+                        "images": sum(f.suffix.lower() in IMAGE_EXT for f in files),
+                        "pdfs": sum(f.suffix.lower() in PDF_EXT for f in files),
+                    })
                 if u.path == "/index":
                     data = json.loads(self._body() or b"{}")
-                    folder = Path(data["folder"]).expanduser().resolve()
-                    if not folder.is_dir():
-                        return self._json({"error": "That folder does not exist"}, 400)
-                    if index.progress.get("active"):
-                        return self._json({"error": "Already indexing"}, 409)
-                    if not data.get("rebuild") and index.load(folder):
-                        (INDEXES / "last.txt").write_text(str(folder), encoding="utf-8")
-                        return self._json({"ok": True, "already_indexed": True})
-                    if not model.ready():
-                        return self._json({"error": model.error or "The model is not ready"}, 503)
-                    threading.Thread(target=index.build, args=(folder, model), daemon=True).start()
-                    return self._json({"ok": True})
+                    folder = selected_folder(data.get("folder"))
+                    with index_start_lock:
+                        if index.progress.get("active"):
+                            return self._json({"error": "Already indexing"}, 409)
+                        if not data.get("rebuild") and index.sync_existing(folder):
+                            (INDEXES / "last.txt").write_text(str(folder), encoding="utf-8")
+                            return self._json({"ok": True, "already_indexed": True, "folder": str(folder)})
+                        if not model.ready():
+                            return self._json({"error": model.error or "The model is not ready"}, 503)
+                        # Reserve the job before starting its worker to prevent double clicks
+                        # or another browser tab from starting a second build at the same time.
+                        index.progress = {"active": True, "phase": "Finding files", "folder": str(folder)}
+                        threading.Thread(target=index.build, args=(folder, model), daemon=True).start()
+                    return self._json({"ok": True, "folder": str(folder)})
                 if u.path == "/search-image":
                     if not self._can_search():
                         return
@@ -679,13 +815,33 @@ def make_handler(model: Model, index: Index):
                         for tmp in (f.name, jpg):
                             if os.path.exists(tmp):
                                 os.unlink(tmp)
-                    res = index.rank(v, 24, parse_qs(u.query).get("type", ["all"])[0])
+                    with index.lock:
+                        res = index.rank(v, 24, parse_qs(u.query).get("type", ["all"])[0])
                     return self._json({"ms": round((time.perf_counter() - t0) * 1000), "results": res})
                 if u.path in ("/open", "/reveal"):
-                    it = index.items[int(json.loads(self._body())["id"])]
-                    open_with_system(it["path"], reveal=u.path == "/reveal")
+                    data = json.loads(self._body())
+                    with index.lock:
+                        self._source_scope(data)
+                        it = index.items[int(data["id"])]
+                        if "revision" in data and u.path == "/open":
+                            try:
+                                stat = Path(it["path"]).stat()
+                            except OSError:
+                                raise RagError("El original ya no está disponible. Se conserva la vista indexada.", 409) from None
+                            if (stat.st_size, stat.st_mtime_ns) != (it["size"], it["mtime"]):
+                                raise RagError("El original ha cambiado desde la indexación. Vuelve a indexarlo.", 409)
+                        open_with_system(it["path"], reveal=u.path == "/reveal")
                     return self._json({"ok": True})
                 self._json({"error": "not found"}, 404)
+            except ValueError as e:
+                self._json({"error": str(e)}, 400)
+            except RagError as e:
+                self._json({"error": str(e)}, e.status)
+            except DatabaseError as e:
+                index.database_status = {"state": "error", "error": str(e)}
+                self._json({"error": str(e)}, 503)
+            except RuntimeError as e:
+                self._json({"error": str(e)}, 503)
             except Exception as e:
                 traceback.print_exc()
                 self._json({"error": f"{type(e).__name__}: {e}"}, 500)
@@ -693,10 +849,25 @@ def make_handler(model: Model, index: Index):
     return Handler
 
 
+def browser_profile_dir() -> Path:
+    """Keep the disposable browser profile in the user's local cache, not the project."""
+    if sys.platform == "win32":
+        base = Path(os.environ.get("LOCALAPPDATA") or Path.home() / "AppData" / "Local")
+    elif sys.platform == "darwin":
+        base = Path.home() / "Library" / "Caches"
+    else:
+        base = Path(os.environ.get("XDG_CACHE_HOME") or Path.home() / ".cache")
+    return base / "EricBusquedaSemantica" / "chrome-app"
+
+
 def open_window(url: str) -> None:
     """Opens the UI as an app window (Chrome/Edge --app mode) or in the default browser."""
     import shutil
     import webbrowser
+
+    if os.environ.get("ERIC_SEARCH_DEFAULT_BROWSER") == "1":
+        webbrowser.open(url)
+        return
 
     candidates = [
         "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
@@ -706,7 +877,7 @@ def open_window(url: str) -> None:
     ]
     for c in candidates:
         if c and Path(c).exists():
-            subprocess.Popen([c, f"--app={url}", "--window-size=1440,900", f"--user-data-dir={HERE / '.chrome-app'}"],
+            subprocess.Popen([c, f"--app={url}", "--window-size=1440,900", f"--user-data-dir={browser_profile_dir()}"],
                              stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
             return
     webbrowser.open(url)
@@ -720,13 +891,33 @@ def main() -> None:
 
     INDEXES.mkdir(exist_ok=True)
     model = Model()
-    index = Index()
+    database = None
+    config_error = ""
+    try:
+        database = VectorDatabase.from_env(ENV_FILE)
+        if database:
+            database.initialize()
+    except DatabaseError as e:
+        config_error = str(e)
+        print(config_error, file=sys.stderr)
+    index = Index(database)
+    if config_error:
+        index.database_config_error = config_error if database is None else ""
+        index.database_status = {"state": "error", "error": config_error}
     last = INDEXES / "last.txt"
     if last.exists():
-        index.load(Path(last.read_text(encoding="utf-8").strip()))
+        folder = Path(last.read_text(encoding="utf-8").strip())
+        try:
+            index.sync_existing(folder)
+        except (RuntimeError, OSError, ValueError) as e:
+            # Recovery restores the previous local snapshot even if PostgreSQL is offline.
+            index.database_status = {"state": "error", "error": str(e)}
+            print(f"PostgreSQL: {e}", file=sys.stderr)
+            index.load(folder)
 
     # Bound to 127.0.0.1 only: not reachable from other machines on the network.
-    server = ThreadingHTTPServer(("127.0.0.1", args.port), make_handler(model, index))
+    rag = RagService(model, index, settings(), AnswerModel(ENV_FILE))
+    server = ThreadingHTTPServer(("127.0.0.1", args.port), make_handler(model, index, rag))
     url = f"http://127.0.0.1:{args.port}"
     print(f"OpenRouter Semantic Search running at {url}  (Ctrl+C to stop)", flush=True)
     if not args.no_window:
