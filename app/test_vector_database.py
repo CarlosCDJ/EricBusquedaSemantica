@@ -16,6 +16,7 @@ from unittest.mock import patch
 
 import numpy as np
 from PIL import Image
+from psycopg.types.json import Jsonb
 
 import search
 from index_storage import IndexStorage, atomic_json
@@ -44,7 +45,7 @@ class DatabaseTests(unittest.TestCase):
         self.source_dir = search.index_dir(source)
         self.original = json.loads((self.source_dir / "index.json").read_text(encoding="utf-8"))
         self.vectors = np.load(self.source_dir / "vectors.npy", allow_pickle=False)
-        self.assertEqual(self.vectors.shape, (9, 2048))
+        self.assertEqual(self.vectors.shape, (9, search.DIMENSIONS))
         self.addCleanup(patch.stopall)
         patch.object(search, "INDEXES", self.root / "indexes").start()
         search.INDEXES.mkdir()
@@ -159,7 +160,7 @@ class DatabaseTests(unittest.TestCase):
 
             def embed_images(self, paths, batch):
                 calls.extend(paths)
-                return np.tile(np.eye(1, 2048, dtype=np.float32), (len(paths), 1))
+                return np.tile(np.eye(1, search.DIMENSIONS, dtype=np.float32), (len(paths), 1))
 
             def embed_documents(self, *args):
                 raise AssertionError("Unchanged PDF text must be reused")
@@ -267,6 +268,45 @@ class DatabaseTests(unittest.TestCase):
             self.build(index)
         self.assertEqual(index.progress["phase"], "Error")
         self.assertEqual(self.rows(), before)
+
+    def test_old_model_is_rejected_even_if_dimensions_match(self):
+        before = self.rows()
+        old = deepcopy(self.data)
+        old["settings"]["model"] = "nvidia/llama-nemotron-embed-vl-1b-v2:free"
+        with self.assertRaisesRegex(DatabaseError, "modelo"):
+            self.db.sync(old, self.vectors, self.directory)
+        self.assertEqual(self.rows(), before)
+
+    def test_schema_migration_is_repeatable_and_preserves_vectors(self):
+        before = self.rows()
+        self.db.initialize()
+        self.db.initialize()
+        self.assertEqual(self.rows(), before)
+        with self.db.connect() as conn:
+            dims = conn.execute("""
+                SELECT DISTINCT vector_dims(b.vector) AS dimensions FROM embeddings b
+                JOIN elementos e ON e.id=b.elemento_id WHERE e.carpeta_id=%s
+                """, (folder_id(self.folder),)).fetchall()
+        self.assertEqual([row["dimensions"] for row in dims], [search.DIMENSIONS])
+
+    def test_old_folder_dimensions_are_not_compared_with_new_query(self):
+        other, data, _ = self.seed("old-model-folder")
+        old_settings = {**data["settings"], "model": "old/embedding-model", "dimensions": 2048}
+        vector = json.dumps([1.0] + [0.0] * 2047)
+        with self.db.connect() as conn:
+            conn.execute("""
+                UPDATE embeddings SET vector=%s::vector
+                WHERE elemento_id IN (SELECT id FROM elementos WHERE carpeta_id=%s)
+                """, (vector, folder_id(other)))
+            conn.execute("""
+                UPDATE carpetas SET modelo=%s, dimensiones=2048, configuracion=%s WHERE id=%s
+                """, (old_settings["model"], Jsonb(old_settings), folder_id(other)))
+        results = self.db.nearest(self.folder, self.vectors[0], search.settings())
+        self.assertTrue(results)
+        self.assertTrue(all(Path(row["archivo"]).is_relative_to(self.folder) for row in results))
+        self.assertEqual(self.db.nearest(other, self.vectors[0], search.settings()), [])
+        with self.assertRaises(DatabaseError):
+            self.db.rag_candidates(other, self.vectors[0], search.settings(), data["revision"])
 
     def test_same_revision_failure_before_promotion_preserves_local_files(self):
         storage = IndexStorage(self.directory)

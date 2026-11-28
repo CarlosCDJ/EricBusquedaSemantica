@@ -32,6 +32,7 @@ from urllib.error import HTTPError, URLError
 from urllib.request import Request, urlopen
 
 from dotenv import dotenv_values
+from embedding_config import MODEL_ID, DIMENSIONS
 from index_storage import IndexStorage
 from vector_database import DatabaseError, VectorDatabase, revision
 from rag import AnswerModel, RagError, RagService
@@ -40,7 +41,6 @@ HERE = Path(__file__).resolve().parent
 ENV_FILE = HERE / ".env"
 INDEXES = HERE / "indexes"
 WEB = HERE / "web"
-MODEL_ID = "nvidia/llama-nemotron-embed-vl-1b-v2:free"
 EMBEDDINGS_URL = "https://openrouter.ai/api/v1/embeddings"
 
 IMAGE_EXT = {".jpg", ".jpeg", ".png", ".webp", ".heic", ".heif", ".bmp", ".gif", ".tif", ".tiff"}
@@ -88,11 +88,15 @@ class Model:
                 data = json.load(response)
         except HTTPError as e:
             # Avoid printing provider responses: they may contain input or credentials.
-            raise RuntimeError(f"OpenRouter returned HTTP {e.code}. Check the key, quota and model availability.") from None
+            raise RuntimeError(f"El modelo de embeddings {MODEL_ID} devolvió HTTP {e.code} en OpenRouter. "
+                               "Comprueba su disponibilidad, la clave y la cuota.") from None
         except (URLError, TimeoutError, OSError):
             raise RuntimeError("Could not reach OpenRouter. Check the internet connection and try again.") from None
         try:
             vector = np.asarray(data["data"][0]["embedding"], dtype=np.float32)
+            if vector.shape != (DIMENSIONS,):
+                raise RuntimeError(f"El modelo de embeddings no devolvió {DIMENSIONS} dimensiones. "
+                                   "Revisa EMBEDDING_MODEL y EMBEDDING_DIMENSIONS; no se guardó el vector.")
             norm = np.linalg.norm(vector)
             if vector.ndim != 1 or not vector.size or not np.isfinite(vector).all() or not np.isfinite(norm) or norm == 0:
                 raise ValueError("invalid vector")
@@ -172,7 +176,8 @@ def find_files(folder: Path) -> list[Path]:
 
 def settings() -> dict:
     """How vectors are made. A previous index is only reused if these match."""
-    return {"model": MODEL_ID, "image_side": IMAGE_SIDE, "page_dpi": PAGE_DPI, "chunk": CHUNK, "overlap": OVERLAP}
+    return {"model": MODEL_ID, "dimensions": DIMENSIONS,
+            "image_side": IMAGE_SIDE, "page_dpi": PAGE_DPI, "chunk": CHUNK, "overlap": OVERLAP}
 
 
 def fold(text: str) -> str:
@@ -222,6 +227,8 @@ class Index:
         vectors = np.load(d / "vectors.npy", allow_pickle=False)
         if vectors.ndim != 2 or len(vectors) != len(data["rows"]):
             raise ValueError("El índice local tiene filas y vectores incompatibles.")
+        if len(vectors) and vectors.shape[1] != DIMENSIONS:
+            raise ValueError("Las dimensiones del índice no coinciden. Vuelve a indexar la carpeta.")
         with self.lock:
             self.folder, self.dir = folder, d
             self.items, self.rows = data["items"], data["rows"]
@@ -706,6 +713,7 @@ def make_handler(model: Model, index: Index, rag=None):
                         pr["seconds"] = round(time.time() - pr["started"], 1)
                     return self._json({
                         "model": model.status, "model_error": model.error, "device": model.device,
+                        "embedding_model": MODEL_ID, "embedding_dimensions": DIMENSIONS,
                         "online": online(), "index": index.summary(), "progress": pr,
                         "database": index.database_status,
                         "rag": rag.answer_model.status() if rag else None,

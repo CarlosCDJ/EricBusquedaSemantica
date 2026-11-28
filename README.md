@@ -4,20 +4,54 @@
 
 **La aplicación permite buscar imágenes y PDF por su contenido y hacer preguntas sobre ellos con respuestas y fuentes.** Este resumen describe la versión actual: índice local, PostgreSQL con pgvector y dos cajas con funciones distintas.
 
-### Dos modelos distintos, una sola clave de OpenRouter
+### Embeddings y respuestas: modelos independientes
 
 | Para qué se utiliza | Modelo |
 |---|---|
-| **Crear embeddings** de imágenes, fragmentos de PDF y consultas: convertirlos en vectores de 2.048 números para buscar por similitud. | **`nvidia/llama-nemotron-embed-vl-1b-v2:free`** |
+| **Crear embeddings** de imágenes, fragmentos de PDF y consultas: convertirlos en vectores de 4.096 números para buscar por similitud. | **`nvidia/nemotron-3.5-embed-8b:free`** |
 | **Responder en la segunda caja:** recibir la pregunta y la evidencia recuperada, leer textos e imágenes y redactar la respuesta con fuentes. | **`nvidia/nemotron-3.5-super-vl:free`** |
+| **Alternativa local para la segunda caja:** responder usando solo fragmentos de texto de PDF. | **`lfm3:1.7b-q4_K_M`**, mediante Ollama |
 
-**Los dos utilizan la misma clave: `OPENROUTER_API_KEY`, guardada en `app/.env`.** No necesitas una clave diferente para la segunda caja. Ambos se llaman a través de OpenRouter: los embeddings usan `/api/v1/embeddings` y las respuestas, `/api/v1/chat/completions`.
+**Los dos modelos de OpenRouter utilizan la misma clave: `OPENROUTER_API_KEY`, guardada en `app/.env`.** Los embeddings usan `/api/v1/embeddings` y las respuestas de Nemotron, `/api/v1/chat/completions`. LFM3 genera la respuesta en Ollama, sin clave adicional; los embeddings siguen utilizando OpenRouter.
 
-- **Modelo de embeddings:** está fijado como `MODEL_ID` en `app/search.py`; `app/vector_database.py` valida que el índice utilice ese mismo modelo.
-- **Modelo de respuestas:** se elige con `RAG_MODEL` en `app/.env`. El valor actual también es el predeterminado en `app/rag.py`.
+- **Modelo de embeddings:** `EMBEDDING_MODEL` y `EMBEDDING_DIMENSIONS` en `app/.env`. `app/embedding_config.py` comparte esos valores entre las llamadas a OpenRouter, el índice local y PostgreSQL.
+- **Proveedor de respuestas:** `RAG_PROVIDER=openrouter` para Nemotron o `RAG_PROVIDER=ollama` para LFM3. Sus modelos se guardan por separado en `RAG_MODEL` y `OLLAMA_MODEL`; basta cambiar el proveedor y reiniciar. [Cómo alternarlos](#alternar-nemotron-y-lfm3-local).
 - **Conexión PostgreSQL:** se guarda como `DATABASE_URL` en ese mismo `app/.env`.
 
-En este equipo los tres valores del `.env` ya están configurados. El modelo de respuestas lo eligió el asistente al implementar la fase 2 por admitir imágenes, respuestas estructuradas y una variante gratuita; **no se copió la selección de modelos de Extracto**. [Detalle de los modelos y su configuración](#73-dos-modelos-con-funciones-distintas).
+En este equipo el `.env` ya está configurado. Nemotron fue elegido al implementar la fase 2 por admitir imágenes, respuestas estructuradas y una variante gratuita; **no se copió la selección de modelos de Extracto**. Ahora también se puede probar LFM3 local en modo solo texto. [Detalle de los modelos y su configuración](#73-dos-modelos-con-funciones-distintas).
+
+### Configuración actual: quién busca y quién responde
+
+```dotenv
+# 1. DOCUMENTOS Y PREGUNTAS -> VECTORES (OpenRouter).
+EMBEDDING_MODEL=nvidia/nemotron-3.5-embed-8b:free
+EMBEDDING_DIMENSIONS=4096
+
+# 2. RESPUESTA FINAL: ollama = LFM3 local; openrouter = Nemotron.
+# RAG_PROVIDER solo selecciona quién redacta, no el modelo de embeddings.
+RAG_PROVIDER=ollama
+OLLAMA_MODEL=lfm3:1.7b-q4_K_M
+OLLAMA_BASE_URL=http://127.0.0.1:11434
+RAG_MODEL=nvidia/nemotron-3.5-super-vl:free
+```
+
+El **28/11/2026** se sustituye el antiguo modelo de embeddings `nvidia/llama-nemotron-embed-vl-1b-v2:free` (HTTP 404) por **Nemotron 3.5 Embed 8B**, comprobado con entradas de pregunta, texto e imagen: devuelve **4.096 dimensiones** en los tres casos. Los vectores antiguos de 2.048 dimensiones no son compatibles con el nuevo modelo.
+
+**No hay que borrar tablas.** La migración `app/database/002_embedding_dimensions.sql` permite almacenar las dimensiones de cada modelo sin truncar ni rellenar vectores existentes. La reindexación sustituye los vectores de cada carpeta tanto en `app/indexes/` como en PostgreSQL, usando el mecanismo transaccional existente. La configuración del modelo y sus dimensiones forman parte de la identidad del índice: no se reutilizan los vectores antiguos aunque los archivos no hayan cambiado.
+
+Para regenerar una carpeta, usa **Index** con la nueva configuración, o ejecuta, con el entorno de Python disponible:
+
+```powershell
+& "$env:LOCALAPPDATA\EricBusquedaSemantica\venv\Scripts\python.exe" app/manage_database.py reindex --folder "$PWD\demo-pequena"
+```
+
+Cambiar solo quién redacta la respuesta no requiere reindexar. Los cambios de `.env` se aplican al **reiniciar la aplicación**.
+
+**Migración realizada en este equipo (28/11/2026):** `demo-pequena` se regeneró en 11,4 segundos, sin reutilizar vectores anteriores: **7 elementos y 9 embeddings de 4.096 dimensiones**, sincronizados localmente y en PostgreSQL. Se verificó que la migración de esquema conservaba exactamente los datos antiguos antes de reindexar.
+
+También se comprobó el recorrido real por HTTP: **pregunta → embedding 8B → recuperación en PostgreSQL → LFM3 local → respuesta con fuentes**. La búsqueda situó la factura en primer lugar y LFM3 respondió **57,21 €** al preguntar por el total de la factura NR-2026-0931. Sigue aplicándose la limitación de calidad de LFM3 descrita más abajo: en esa respuesta citó también el manual, que no era pertinente.
+
+Verificación del cambio: **58 pruebas Python** (incluidas 18 de integración PostgreSQL) y **17 pruebas de interfaz**, todas correctas. Se comprueban también el rechazo de índices del modelo anterior, las dimensiones incompatibles y la separación entre carpetas con vectores de tamaños diferentes.
 
 ### Cómo empezar y qué hace cada caja
 
@@ -39,6 +73,8 @@ Por ejemplo, en `demo-pequena`: **«¿Qué plan cuesta 99 euros al mes y qué in
 
 **Al preguntar en la segunda caja:**
 
+El siguiente recorrido describe Nemotron. Con LFM3 se seleccionan únicamente candidatas textuales y se envían sus fragmentos a Ollama, sin imágenes.
+
 ```text
 Pregunta → embedding de la pregunta → búsqueda en pgvector
          → selección de hasta 6 imágenes/páginas de la carpeta activa
@@ -47,6 +83,8 @@ Pregunta → embedding de la pregunta → búsqueda en pgvector
 ```
 
 Los vectores sirven para encontrar la evidencia. **El modelo que responde recibe el contenido real seleccionado, no los números de los embeddings.** Por eso puede leer también capturas y páginas escaneadas.
+
+**Explicación paso a paso:** [cuántos registros se crean y qué imágenes y fragmentos recibe realmente el LLM, con ejemplos de PDF de una y diez páginas](#cómo-se-crean-los-embeddings-y-qué-se-envía-realmente-al-llm).
 
 ### Dónde queda la información
 
@@ -76,7 +114,146 @@ Para terminar, pulsa **Ctrl+C en la terminal** y espera a la limpieza. Se elimin
 
 ---
 
+## Cómo se crean los embeddings y qué se envía realmente al LLM
+
+**Este apartado describe el modo multimodal de Nemotron.** La indexación es la misma al usar LFM3, pero su respuesta utiliza solo el ranking textual y los fragmentos de PDF, sin imágenes. Véase [cómo alternar los modelos](#alternar-nemotron-y-lfm3-local).
+
+### 1. Cuántos registros se crean en `embeddings`
+
+**Se crea un registro de modalidad `image` por cada fotografía o captura y por cada página de un PDF. Además, se crea un registro de modalidad `text` por cada fragmento de texto extraído de los PDF.**
+
+**No hay necesariamente un único vector por archivo PDF: las páginas determinan los vectores visuales y los fragmentos determinan los vectores textuales.**
+
+| Contenido indexado | Registros `image` | Registros `text` |
+|---|---:|---:|
+| Una fotografía o captura | 1 | 0 |
+| Un PDF de una página, escaneado y sin texto extraíble | 1 | 0 |
+| Un PDF de una página cuyo texto ocupa tres fragmentos | 1 | 3 |
+| Un PDF de diez páginas, todas escaneadas y sin texto extraíble | 10 | 0 |
+| Un PDF de diez páginas, con tres fragmentos de texto por página | 10 | 30 |
+
+En el último ejemplo se guardan **40 registros: 10 visuales y 30 textuales**. Son distintas representaciones del mismo PDF, no cuarenta documentos.
+
+### 2. Qué ocurre si el PDF contiene imágenes, texto o ambos
+
+La aplicación procesa **cada página** por dos caminos independientes:
+
+1. Genera una imagen de la página completa y obtiene su vector visual.
+2. Intenta extraer el texto de esa página y genera los vectores de sus fragmentos.
+
+Por tanto:
+
+- **Página con texto extraíble:** tiene representación visual y, si alcanza el mínimo de texto indicado más abajo, textual.
+- **Página escaneada sin texto extraíble:** solo tiene representación visual.
+- **Página con texto e imágenes mezclados:** la representación visual incluye todo; los fragmentos contienen únicamente el texto que se pueda extraer.
+
+**No se aplica OCR para transcribir las letras de fotografías o escaneos.** Ver letras al abrir un PDF no significa que esas letras estén almacenadas como texto extraíble. Ambos son PDF válidos; la diferencia es cómo está almacenado su contenido.
+
+Una imagen incrustada en una página **no recibe un vector independiente**: queda incluida en la representación visual de esa página. Tampoco se crea automáticamente una transcripción del texto que aparezca dentro de esa imagen.
+
+### 3. Cuánto mide un fragmento de texto
+
+La configuración actual es:
+
+| Parámetro | Valor |
+|---|---|
+| Tamaño máximo del fragmento | **700 caracteres**, no palabras ni tokens |
+| Solapamiento entre fragmentos consecutivos | **120 caracteres** |
+| Ámbito de división | Cada página por separado; no se mezcla texto de páginas distintas |
+
+El siguiente fragmento repite los últimos 120 caracteres del anterior para conservar contexto. El último puede ser más corto. La división se hace por posiciones de caracteres: **no garantiza respetar frases, líneas de factura o apartados completos**.
+
+Si el texto total extraído y normalizado de una página tiene **menos de 25 caracteres**, no se generan fragmentos textuales para esa página.
+
+### 4. Qué se guarda y qué no contiene un vector
+
+Cada registro de `embeddings` guarda:
+
+- Su modalidad: `image` o `text`.
+- Su vector de **4.096 números** con el modelo actual (2.048 con el modelo anterior).
+- La referencia al elemento correspondiente: una imagen o una página PDF.
+- Su posición dentro de la modalidad.
+- En modalidad `text`, también **el texto literal del fragmento**, en la columna `contenido`. En modalidad `image`, esa columna queda vacía: no contiene una transcripción.
+
+El nombre del archivo, la página y otros metadatos se relacionan mediante `elementos`. Las imágenes preparadas se guardan en el índice local, en `thumbs/`; **sus píxeles no están dentro del vector ni como binarios en PostgreSQL**.
+
+**Un vector no es una copia comprimida y reversible del documento.** Sirve para buscar similitudes; no garantiza conservar de forma recuperable cada palabra, cifra o detalle.
+
+En la carpeta de ejemplo `demo-pequena`, los nueve registros se explican así:
+
+| Archivos | Registros `image` | Registros `text` |
+|---|---:|---:|
+| Dos fotos y dos capturas | 4 | 0 |
+| `factura_2026_0931.pdf`, una página | 1 | 1 |
+| `manual_es.pdf`, una página | 1 | 1 |
+| `SCAN_20261012_0001.pdf`, una página escaneada sin texto extraíble | 1 | 0 |
+| **Total** | **7** | **2** |
+
+La factura produjo un fragmento de **517 caracteres** y el manual uno de **663 caracteres**. El tercer PDF no falta: está representado visualmente, pero no tiene transcripción textual.
+
+### 5. Cómo recupera información la segunda caja
+
+La segunda caja no envía automáticamente todos los documentos al LLM. Primero convierte la pregunta en un vector y busca por similitud en PostgreSQL, dentro de la carpeta activa:
+
+1. Obtiene hasta **12 imágenes o páginas candidatas por similitud visual**.
+2. Obtiene hasta **12 páginas PDF candidatas por similitud textual**, utilizando el mejor fragmento de cada página para clasificarlas. Son hasta doce páginas, no únicamente doce fragmentos.
+3. Para cada página candidata textual, recupera **hasta sus tres fragmentos mejor puntuados**. No tienen por qué ser consecutivos; al enviarlos, los coloca en su orden original.
+4. Combina ambas listas y selecciona **como máximo seis imágenes o páginas distintas**, sin contar dos veces una página que aparezca en ambas listas.
+
+**El límite es de seis imágenes/páginas para toda la pregunta, no de seis documentos PDF completos ni de seis páginas por cada PDF.**
+
+Actualmente no se reduce automáticamente la selección a una sola página porque parezca suficiente: **si hay suficientes candidatas, se seleccionan seis**. Que una página sea candidata no demuestra que contenga la respuesta.
+
+### 6. Qué recibe el LLM: páginas concretas, con ejemplos completos
+
+**La aplicación selecciona imágenes o páginas, no necesariamente documentos completos. Un mismo PDF puede aportar varias páginas a una misma respuesta.**
+
+- Para una fotografía o captura seleccionada, envía **su imagen completa preparada**, sin fragmentos documentales de texto.
+- Para un PDF, selecciona **páginas concretas**. Por cada página seleccionada envía **su imagen completa preparada y hasta tres fragmentos de texto recuperados de esa página**.
+- Si esa página no tiene texto extraíble, envía únicamente su imagen.
+- Una página seleccionada por la búsqueda visual también puede llegar sin fragmentos si no entró en la lista de candidatas textuales.
+
+**No se genera una sola imagen que contenga todo el PDF, ni se recorta la página alrededor del fragmento encontrado.** Si se seleccionan seis páginas, se envían seis imágenes: una por cada página seleccionada.
+
+#### Ejemplos: desde lo indexado hasta lo enviado
+
+**En cada fila suponemos que la carpeta contiene únicamente el archivo indicado y que cada fragmento tiene como máximo los 700 caracteres configurados:**
+
+| Archivo consultado | Qué se guarda al indexarlo | Qué se selecciona al preguntar | Qué recibe el LLM |
+|---|---|---|---|
+| Una fotografía o captura | 1 registro `image` y 0 `text` | Esa imagen | **1 imagen y 0 fragmentos** |
+| PDF de una página con tres fragmentos | 1 registro `image` y 3 `text` | Esa página | **1 imagen de página y 3 fragmentos** |
+| PDF de diez páginas con tres fragmentos en cada página | 10 registros `image` y 30 `text` | Seis páginas del PDF | **6 imágenes de página y 18 fragmentos** |
+| PDF de diez páginas escaneadas, sin texto extraíble | 10 registros `image` y 0 `text` | Seis páginas del PDF | **6 imágenes de página y 0 fragmentos** |
+
+En el ejemplo de diez páginas con tres fragmentos por página, las diez páginas caben en las listas de candidatas. Se eligen seis y se recuperan sus tres fragmentos: **6 × 3 = 18 fragmentos enviados, frente a los 30 que hay guardados**. No se envía únicamente el fragmento con la coincidencia más fuerte.
+
+Si las páginas combinan texto extraíble e imágenes, se aplica la misma regla: cada imagen enviada muestra la página completa, incluidas sus imágenes incrustadas, y los fragmentos aportan el texto extraído.
+
+En todos los casos el modelo también recibe **tu pregunta y la identificación de cada fuente**: un identificador como `S1`, su ruta relativa y el número de página cuando corresponda.
+
+Si hay varios archivos en la carpeta, las seis fuentes pueden repartirse entre ellos. **No se envía automáticamente el archivo PDF entero ni todas sus páginas y fragmentos.**
+
+Una fotografía, captura o página escaneada puede servir para responder aunque no aporte fragmentos: el modelo multimodal ve la imagen e intenta interpretar lo que sea legible en ella. **Esto no significa que se haya generado y almacenado una transcripción OCR.**
+
+### 7. Límites y privacidad de este recorrido
+
+- El presupuesto total configurado para los fragmentos enviados es de **16.000 caracteres**. Si se supera, se recorta el texto. Los dieciocho fragmentos del ejemplo anterior caben en ese presupuesto.
+- Las imágenes enviadas son **copias preparadas**, no necesariamente imágenes con la resolución original. Los detalles pequeños o borrosos pueden resultar ilegibles.
+- **No se envían los vectores al LLM de respuestas**: se envían imágenes y texto reales.
+- Ese contenido seleccionado **sale del ordenador hacia OpenRouter**. Durante la indexación también se envía contenido al servicio que genera los embeddings.
+- El modelo puede citar solo algunas de las fuentes recibidas; las fuentes citadas no equivalen necesariamente a toda la evidencia enviada.
+- Una selección de seis páginas **no equivale a una lectura exhaustiva de todo el PDF o de toda la carpeta**.
+
+**Resumen: los vectores sirven para localizar candidatos; el LLM responde leyendo las imágenes y los fragmentos seleccionados.** La búsqueda de la primera caja no hace esta llamada al modelo de respuestas, aunque generar los embeddings también utiliza el servicio externo.
+
+Referencias del código: [preparación de imágenes, páginas y fragmentos](app/search.py), [recuperación en PostgreSQL](app/vector_database.py) y [selección y envío al modelo de respuestas](app/rag.py).
+
+---
+
 ## Índice de la documentación completa
+
+- [Cómo se crean los embeddings y qué se envía realmente al LLM](#cómo-se-crean-los-embeddings-y-qué-se-envía-realmente-al-llm).
 
 0. [Cómo arrancar la aplicación en Windows](#0-cómo-arrancar-la-aplicación-en-windows)
 1. [Cómo funciona la aplicación](#1-cómo-funciona-la-aplicación)
@@ -84,6 +261,8 @@ Para terminar, pulsa **Ctrl+C en la terminal** y espera a la limpieza. Se elimin
 3. [README original en inglés](#3-readme-original-en-inglés)
 4. [Traducción del README al español](#4-traducción-del-readme-al-español)
 5. [Adaptar el proyecto a un nuevo modelo de embeddings](#5-adaptar-el-proyecto-a-un-nuevo-modelo-de-embeddings)
+6. [Almacenamiento y sincronización con PostgreSQL](#6-mejora-de-fase-1-postgresql-con-pgvector)
+7. [Preguntas con respuesta y fuentes](#7-fase-2-preguntas-con-respuesta-y-fuentes)
 
 ---
 
@@ -109,7 +288,7 @@ Al terminar con Ctrl+C elimina esa carpeta del entorno, **incluida la que pudier
 
 Si se fuerza el cierre de la terminal o se apaga el equipo de golpe, la limpieza podría no ejecutarse; en ese caso, el siguiente arranque intentará eliminar el entorno antes de crear uno nuevo. Los archivos temporales o cachés de otras herramientas pueden permanecer en el equipo.
 
-**Privacidad y límites:** el índice se guarda localmente, pero las imágenes preparadas, los fragmentos de texto y las consultas enviados para generar vectores salen del ordenador hacia OpenRouter. Usa primero los ejemplos. El modelo `nvidia/llama-nemotron-embed-vl-1b-v2:free` tiene límites de uso y disponibilidad; la versión actual aún no gestiona automáticamente las pausas por cuota ni conserva los avances parciales si se interrumpe una indexación.
+**Privacidad y límites:** el índice se guarda localmente, pero las imágenes preparadas, los fragmentos de texto y las consultas enviados para generar vectores salen del ordenador hacia OpenRouter. Usa primero los ejemplos. El modelo `nvidia/nemotron-3.5-embed-8b:free` tiene límites de uso y disponibilidad; la versión actual aún no gestiona automáticamente las pausas por cuota ni conserva los avances parciales si se interrumpe una indexación.
 
 La segunda caja también envía a OpenRouter la pregunta y los textos/imágenes seleccionados como evidencia para generar la respuesta. Su modelo y límites se explican en el apartado 7.
 
@@ -228,7 +407,7 @@ Modelo NVIDIA a través de OpenRouter
             └── PostgreSQL: metadatos, texto y vectores de pgvector
 ```
 
-**No se generan dos embeddings del mismo contenido para guardarlo en dos sitios.** Importar un índice ya completado tampoco llama a OpenRouter. El modelo sigue siendo `nvidia/llama-nemotron-embed-vl-1b-v2:free`, con **2.048 dimensiones** para texto e imágenes.
+**No se generan dos embeddings del mismo contenido para guardarlo en dos sitios.** Importar un índice compatible ya completado tampoco llama a OpenRouter. Desde el 28/11/2026 el modelo es `nvidia/nemotron-3.5-embed-8b:free`, con **4.096 dimensiones** para texto e imágenes.
 
 La primera caja sigue buscando con NumPy y el índice local: conserva la normalización por modalidad, el refuerzo para códigos exactos y la presentación de archivos/páginas. Se envía con **Enter**. La lupa es un icono; **With an image** busca a partir de una imagen elegida. La segunda caja y las respuestas generadas se han incorporado después, en la fase 2 descrita en el apartado 7.
 
@@ -264,7 +443,7 @@ El módulo rechaza una conexión que apunte a una base con otro nombre. Así, un
 |---|---|---|
 | `carpetas` | Una carpeta indexada | UUID estable, ruta absoluta normalizada, modelo, dimensiones, configuración de imágenes/chunks, revisión del contenido, estadísticas y fecha de actualización. |
 | `elementos` | Una imagen o una página PDF | UUID estable, carpeta, ruta relativa, archivo original, página (`0` para una imagen), tipo, ruta de la miniatura, huella del elemento y metadatos JSON. |
-| `embeddings` | Un vector de imagen o de fragmento de texto | UUID estable, elemento al que pertenece, modalidad `image`/`text`, orden, texto del fragmento y `vector(2048)`. |
+| `embeddings` | Un vector de imagen o de fragmento de texto | UUID estable, elemento al que pertenece, modalidad `image`/`text`, orden, texto del fragmento y `vector`, de 4.096 dimensiones con el modelo actual. |
 
 Las relaciones son:
 
@@ -354,7 +533,7 @@ La interfaz muestra **PostgreSQL · N vectores sincronizados**, pendiente, sin c
 - Ordena los candidatos con el operador de distancia coseno **`<=>`** de pgvector.
 - Devuelve el texto, la modalidad, el archivo, la página, la miniatura y la similitud.
 
-La búsqueda es **exacta**. Se almacenan los 2.048 componentes originales, sin recortarlos ni convertirlos a menor precisión. No se ha creado un HNSW sobre `vector(2048)`: ese tipo de índice admite como máximo 2.000 dimensiones para `vector` en la versión utilizada. Los índices SQL existentes aceleran las relaciones por carpeta y elemento.
+La búsqueda es **exacta**. Se almacenan los 4.096 componentes del modelo actual, sin recortarlos ni rellenar los vectores antiguos. No se ha creado un HNSW: ese tipo de índice admite como máximo 2.000 dimensiones para `vector` en la versión utilizada. Los índices SQL existentes aceleran las relaciones por carpeta y elemento. La columna permite conservar temporalmente carpetas con modelos/dimensiones anteriores; la aplicación solo consulta índices compatibles con su configuración activa.
 
 Este método proporciona candidatos por coseno; **no sustituye el ranking del primer buscador**, que además combina modalidades y refuerza coincidencias de códigos. Tampoco demuestra por sí solo que un candidato contenga la respuesta.
 
@@ -463,7 +642,7 @@ La recuperación de esta segunda caja se ejecuta en **PostgreSQL**, no en el ran
 
 | Función | Modelo en OpenRouter | Entrada / salida |
 |---|---|---|
-| Indexar y convertir preguntas en vectores | `nvidia/llama-nemotron-embed-vl-1b-v2:free` | Texto o imagen → vector de 2.048 dimensiones. |
+| Indexar y convertir preguntas en vectores | `nvidia/nemotron-3.5-embed-8b:free` | Texto o imagen → vector de 4.096 dimensiones. |
 | Leer evidencia y redactar la respuesta | `nvidia/nemotron-3.5-super-vl:free` | Pregunta, fragmentos e imágenes → respuesta escrita y referencias. |
 
 Ambos utilizan **la misma `OPENROUTER_API_KEY`**. El modelo generativo se configura con:
@@ -472,23 +651,73 @@ Ambos utilizan **la misma `OPENROUTER_API_KEY`**. El modelo generativo se config
 RAG_MODEL=nvidia/nemotron-3.5-super-vl:free
 ```
 
-Este valor ya se ha añadido a `app/.env` y aparece en `app/.env.example`. Si se omite, ese mismo modelo es el predeterminado. Para cambiarlo, el nuevo modelo debe admitir **imágenes, JSON Schema y los parámetros de generación utilizados**; no basta con elegir un modelo de embeddings o uno exclusivamente textual. Cierra y vuelve a abrir la aplicación después de cambiarlo.
+Este valor aparece en `app/.env` y en `app/.env.example` y se utiliza cuando `RAG_PROVIDER=openrouter` (el proveedor predeterminado). Para cambiar el modelo de OpenRouter, el nuevo modelo debe admitir **imágenes, JSON Schema y los parámetros de generación utilizados**. Para LFM3, utiliza el modo Ollama descrito a continuación. Cierra y vuelve a abrir la aplicación después de cambiar la configuración.
 
-El catálogo y el endpoint públicos consultados el **14/11/2026** indican entrada de texto/imágenes, salida textual y soporte de respuestas estructuradas. La tarifa publicada de la variante `:free` es **0 USD de entrada y salida**. Eso no garantiza disponibilidad ni cuota ilimitada.
+#### Alternar Nemotron y LFM3 local
+
+En `app/.env` conserva estas opciones:
+
+```dotenv
+# Cambia solo esta línea: ollama u openrouter.
+RAG_PROVIDER=ollama
+
+# Se utiliza cuando RAG_PROVIDER=openrouter.
+RAG_MODEL=nvidia/nemotron-3.5-super-vl:free
+
+# Se utiliza cuando RAG_PROVIDER=ollama.
+OLLAMA_MODEL=lfm3:1.7b-q4_K_M
+OLLAMA_BASE_URL=http://127.0.0.1:11434
+```
+
+1. Para **LFM3**, abre Ollama, usa `RAG_PROVIDER=ollama` y arranca `app/open_search.bat`.
+2. Para **Nemotron**, cambia únicamente a `RAG_PROVIDER=openrouter`.
+3. Si la aplicación estaba abierta, ciérrala con **Ctrl+C** y vuelve a arrancarla. La segunda caja muestra el modelo y el modo activos.
+
+**No hace falta reindexar.** Se aprovechan los fragmentos y vectores existentes.
+
+| | Nemotron / OpenRouter | LFM3 / Ollama |
+|---|---|---|
+| Evidencia utilizada | Texto e imágenes de las páginas seleccionadas | Solo fragmentos de texto extraído de PDF |
+| Selección | Combinación de ranking visual y textual | Ranking textual, hasta seis páginas con texto |
+| Capturas, fotografías y escaneos sin texto | Puede leer sus imágenes | No puede leerlos; no se aplica OCR |
+| Generación | Servicio externo | Servidor Ollama configurado, local por defecto |
+| Respuestas y fuentes | JSON validado y citas | Mismo contrato y validación de citas |
+
+El modo Ollama llama a `/api/chat`, exige JSON Schema y desactiva el razonamiento para esta prueba rápida (`think=false`). Utiliza 16.384 tokens de contexto y hasta 2.048 de salida. La primera respuesta puede tardar más mientras carga el modelo. Si no hay fragmentos textuales recuperables, la aplicación lo indica sin pedir una generación.
+
+**La aplicación todavía necesita Internet y `OPENROUTER_API_KEY` para los embeddings**, también al preguntar con LFM3: el embedding de la pregunta sigue siendo remoto. Lo local es la generación de la respuesta. La selección de fuentes difiere entre ambos modos; para comparar calidad, empieza por preguntas sobre PDF con texto extraíble, como la factura o el manual de `demo-pequena`. La interfaz muestra el tiempo total de cada pregunta.
+
+**Comprobación real del 28/11/2026:** LFM3 recibió los dos fragmentos ya indexados de la factura y el manual, con el modelo cargado en Ollama:
+
+| Pregunta | Resultado observado | Tiempo de generación |
+|---|---|---|
+| Total de la factura NR-2026-0931 | Respondió correctamente **57,21 €**. | 4,6 s |
+| Frecuencia de descalcificación de la EX-200 | Respondió correctamente **cada dos meses o cuando parpadee la luz naranja**. | 7,7 s |
+| Plan de 99 euros al mes, cuya evidencia está en una captura | No reconoció la insuficiencia de los textos; inventó periodicidad anual y cálculos contradictorios. | 17,9 s |
+
+En los tres casos citó ambos fragmentos, incluso cuando solo uno era pertinente. **La validación de JSON y de identificadores de fuentes no garantiza que las afirmaciones sean correctas.** Estos ejemplos muestran que el modelo funciona técnicamente, pero no justifican considerarlo igual de fiable que otro modelo; no se hizo una comparación simultánea con Nemotron.
+
+**Bloqueo observado en aquella prueba, antes del cambio de embeddings:** las preguntas devolvían **HTTP 404** para `nvidia/llama-nemotron-embed-vl-1b-v2:free`, y ese identificador no aparecía en el catálogo público de embeddings. Por eso los tiempos anteriores corresponden solo a la generación local con los fragmentos guardados, no al recorrido completo desde la interfaz. La sustitución por Nemotron 3.5 Embed 8B se describe al inicio de este documento.
+
+Las comprobaciones automáticas del cambio pasaron: **38 pruebas Python** y **17 de interfaz**; las 15 pruebas optativas de integración PostgreSQL no se ejecutaron en esa tanda.
+
+Para Nemotron, el catálogo y el endpoint públicos consultados el **14/11/2026** indican entrada de texto/imágenes, salida textual y soporte de respuestas estructuradas. La tarifa publicada de la variante `:free` es **0 USD de entrada y salida**. Eso no garantiza disponibilidad ni cuota ilimitada.
 
 ### 7.4. Qué evidencia recibe el modelo
 
-La aplicación recupera hasta **12 elementos por modalidad**: imagen y texto. Para cada candidato textual conserva hasta **3 fragmentos relevantes de la página**, ordenados por su posición original al presentarlos.
+**Explicación con recuento de registros y ejemplos completos de fotografías y PDF de una y diez páginas:** [cómo se crean los embeddings y qué se envía realmente al LLM](#cómo-se-crean-los-embeddings-y-qué-se-envía-realmente-al-llm).
 
-Combina las posiciones de ambas listas mediante *reciprocal rank fusion*: cada imagen/página recibe una contribución por su posición en cada modalidad, sin comparar directamente sus diferentes escalas de similitud. Repetir muchos chunks de una misma página no multiplica su contribución. De esa combinación se seleccionan **como máximo 6 elementos distintos**.
+La aplicación recupera hasta **12 imágenes/páginas candidatas por similitud visual** y hasta **12 páginas PDF candidatas por similitud textual**. Para cada candidata textual conserva hasta **3 fragmentos mejor puntuados de la página**, ordenados por su posición original al presentarlos.
 
-Por cada fuente seleccionada se envía:
+Combina las posiciones de ambas listas mediante *reciprocal rank fusion*: cada imagen/página recibe una contribución por su posición en cada modalidad, sin comparar directamente sus diferentes escalas de similitud. Repetir muchos chunks de una misma página no multiplica su contribución. De esa combinación se seleccionan **como máximo 6 imágenes/páginas distintas en total por pregunta, no seis por PDF**.
+
+Cada fuente es **una imagen o una página concreta**, no necesariamente un documento completo. Un PDF puede aportar varias páginas. Por cada fuente seleccionada se envía:
 
 - Un identificador como `S1`, su ruta relativa y su número de página.
 - Los fragmentos recuperados disponibles, con un presupuesto total de **16.000 caracteres**.
-- **La imagen real preparada en el índice**, codificada para enviarla a OpenRouter.
+- **La imagen completa preparada en el índice** de esa fotografía/captura o de esa página PDF, no un recorte del fragmento encontrado, codificada para enviarla a OpenRouter.
 
-No se envían los 2.048 números del embedding al modelo generativo. Tampoco se envía toda la carpeta ni las rutas absolutas del ordenador. Se envían la pregunta y los textos/imágenes de la selección recuperada.
+No se envían los números del embedding al modelo generativo. Tampoco se envía toda la carpeta ni las rutas absolutas del ordenador. Se envían la pregunta y los textos/imágenes de la selección recuperada.
 
 Las imágenes proceden de `thumbs`: son la versión preparada al indexar. Se limitan adicionalmente a 1.600 píxeles de lado y 1 MiB por imagen para acotar la petición; no se inventa resolución que ya no estuviera en la copia indexada. El texto muy pequeño o borroso puede seguir siendo ilegible.
 
@@ -525,7 +754,7 @@ Preguntar de nuevo genera otra respuesta; no se mantiene una caché de respuesta
 
 Según la [documentación de límites de OpenRouter](https://openrouter.ai/docs/api/reference/limits), las variantes gratuitas tienen límites generales de **20 solicitudes por minuto** y **50 al día** para cuentas por debajo del umbral de compra de 10 créditos; el límite diario publicado sube a **1.000** al alcanzar ese umbral. Puede haber límites adicionales del proveedor o condiciones de la cuenta.
 
-La aplicación limita la respuesta a 1.800 tokens y evita preguntas simultáneas o dobles pulsaciones. No hace reintentos automáticos ni cambia a otro modelo cuando falla. Un error de cuota, conexión, disponibilidad o respuesta incompleta se muestra como error, no como «no hay información».
+La aplicación permite hasta 8.192 tokens de salida en OpenRouter (compartidos entre razonamiento y respuesta final) y 2.048 en Ollama, y evita preguntas simultáneas o dobles pulsaciones. No hace reintentos automáticos ni cambia a otro modelo cuando falla. Un error de cuota, conexión, disponibilidad o respuesta incompleta se muestra como error, no como «no hay información».
 
 El coste mostrado junto a una respuesta es el `usage.cost` comunicado por OpenRouter para **esa generación**, no un cálculo del gasto acumulado ni de la llamada separada de embeddings.
 

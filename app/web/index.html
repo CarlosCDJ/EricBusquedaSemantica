@@ -271,7 +271,7 @@ async function poll(){
   try { status = await api('/status'); } catch(e){ return; }
   const m = status.model, pm = $('#pillModel');
   pm.querySelector('span:last-child').textContent =
-    m === 'ready' ? 'NVIDIA embeddings · OpenRouter' :
+    m === 'ready' ? `Embeddings: ${status.embedding_model || 'NVIDIA'} · OpenRouter` :
     m === 'error' ? (status.model_error || 'OpenRouter configuration error') : 'Configuring OpenRouter…';
   pm.querySelector('.dot').style.background = m === 'ready' ? 'var(--accent)' : m === 'error' ? '#e5484d' : 'var(--warn)';
   const pn = $('#pillNet');
@@ -528,8 +528,11 @@ function updateRagStatus(){
   }
   const ix = status.index, config = status.rag;
   $('#ragScope').textContent = ix ? `Carpeta consultada: ${ix.folder}` : 'Selecciona e indexa una carpeta.';
+  const delivery = config?.provider === 'ollama'
+    ? 'Ollama · solo texto de PDF, sin lectura de imágenes · embeddings de la pregunta vía OpenRouter'
+    : 'se envían sus textos e imágenes a OpenRouter';
   $('#ragModel').textContent = config
-    ? `Modelo: ${config.model}${config.reasoning_enabled ? ' · razonamiento activado' : ''} · hasta ${config.max_sources} fuentes por pregunta · se envían sus textos e imágenes a OpenRouter`
+    ? `Modelo: ${config.model}${config.reasoning_enabled ? ' · razonamiento activado' : ''} · hasta ${config.max_sources} fuentes por pregunta · ${delivery}`
     : 'Servicio de preguntas no disponible en esta ejecución.';
   const blocked = !ix || !config?.ready || !ix.revision || status.progress?.active || picking || pendingFolder || startingIndex;
   $('#btnAsk').disabled = asking || !!blocked;

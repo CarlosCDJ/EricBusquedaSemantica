@@ -12,11 +12,11 @@ from psycopg.conninfo import conninfo_to_dict, make_conninfo
 from psycopg.rows import dict_row
 from psycopg.types.json import Jsonb
 from dotenv import dotenv_values
+from embedding_config import DIMENSIONS, MODEL_ID
 
 DATABASE_NAME = "eric_busqueda_semantica"
-DIMENSIONS = 2048
-MODEL_ID = "nvidia/llama-nemotron-embed-vl-1b-v2:free"
 MIGRATION = Path(__file__).parent / "database" / "001_phase1.sql"
+DIMENSIONS_MIGRATION = MIGRATION.with_name("002_embedding_dimensions.sql")
 
 
 class DatabaseError(RuntimeError):
@@ -96,6 +96,7 @@ class VectorDatabase:
         with self.connect() as conn:
             conn.execute("SELECT pg_advisory_xact_lock(793841026)")
             conn.execute(MIGRATION.read_text(encoding="utf-8"))
+            conn.execute(DIMENSIONS_MIGRATION.read_text(encoding="utf-8"))
 
     def current_revision(self, folder):
         with self.connect() as conn:
@@ -104,13 +105,14 @@ class VectorDatabase:
             return row["revision"] if row else None
 
     def validate(self, data, vectors):
-        if data["settings"].get("model") != MODEL_ID:
-            raise DatabaseError("El índice no utiliza el modelo NVIDIA configurado para esta base.")
+        if (data["settings"].get("model") != MODEL_ID
+                or data["settings"].get("dimensions") != DIMENSIONS):
+            raise DatabaseError("El índice no utiliza el modelo y las dimensiones de embeddings configurados.")
         if vectors.ndim != 2 or len(vectors) != len(data["rows"]):
             raise DatabaseError("El índice contiene filas y vectores que no se corresponden.")
         if len(vectors) and (vectors.shape[1] != DIMENSIONS or not np.isfinite(vectors).all()
                              or (np.linalg.norm(vectors, axis=1) == 0).any()):
-            raise DatabaseError("Se requieren vectores válidos de 2048 dimensiones.")
+            raise DatabaseError(f"Se requieren vectores válidos de {DIMENSIONS} dimensiones.")
         for row in data["rows"]:
             if not 0 <= row["item"] < len(data["items"]) or row["kind"] not in ("image", "text"):
                 raise DatabaseError("El índice contiene referencias o modalidades inválidas.")
@@ -164,7 +166,7 @@ class VectorDatabase:
             eid = element_id(data["folder"], relative, page)
             ids.append(eid)
             parts = rows_of.get(i, [])
-            h = hashlib.sha256(digest(item).encode())
+            h = hashlib.sha256(digest({"item": item, "settings": data["settings"]}).encode())
             for row, vector in parts:
                 h.update(digest({k: v for k, v in row.items() if k != "item"}).encode())
                 h.update(np.asarray(vector, dtype="<f4").tobytes())
@@ -201,7 +203,7 @@ class VectorDatabase:
         """Exact cosine candidates, folder-scoped; no generative answer in phase 1."""
         q = np.asarray(vector, dtype=np.float32)
         if q.shape != (DIMENSIONS,) or not np.isfinite(q).all() or np.linalg.norm(q) == 0:
-            raise ValueError("La consulta necesita un vector válido de 2048 dimensiones.")
+            raise ValueError(f"La consulta necesita un vector válido de {DIMENSIONS} dimensiones.")
         with self.connect() as conn:
             return conn.execute("""
                 SELECT e.archivo, e.pagina, e.tipo, e.miniatura, b.modalidad, b.orden, b.contenido,
@@ -233,7 +235,7 @@ class VectorDatabase:
         """Separate image/text rankings; up to three best text chunks per candidate page."""
         q = np.asarray(vector, dtype=np.float32)
         if q.shape != (DIMENSIONS,) or not np.isfinite(q).all() or np.linalg.norm(q) == 0:
-            raise ValueError("La pregunta necesita un embedding válido de 2048 dimensiones.")
+            raise ValueError(f"La pregunta necesita un embedding válido de {DIMENSIONS} dimensiones.")
         literal = vector_literal(q)
         with self.connect() as conn:
             conn.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")

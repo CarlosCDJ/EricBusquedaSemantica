@@ -13,11 +13,16 @@ from PIL import Image
 import pymupdf
 
 import search
+import embedding_config
 
 
 class FakeResponse:
+    def __init__(self, dimensions=None):
+        self.dimensions = search.DIMENSIONS if dimensions is None else dimensions
+
     def __enter__(self):
-        return io.BytesIO(json.dumps({"data": [{"embedding": [3.0, 4.0]}]}).encode())
+        vector = [3.0, 4.0] + [0.0] * (self.dimensions - 2)
+        return io.BytesIO(json.dumps({"data": [{"embedding": vector}]}).encode())
 
     def __exit__(self, *args):
         pass
@@ -50,9 +55,10 @@ class OpenRouterTests(unittest.TestCase):
             query = self.model.embed_query("factura")
             document = self.model.embed_documents(["texto"])
             picture = self.model.embed_images([str(image)])
-        np.testing.assert_allclose(query, [0.6, 0.8])
-        self.assertEqual(document.shape, (1, 2))
-        self.assertEqual(picture.shape, (1, 2))
+        np.testing.assert_allclose(query[:2], [0.6, 0.8])
+        self.assertEqual(query.shape, (search.DIMENSIONS,))
+        self.assertEqual(document.shape, (1, search.DIMENSIONS))
+        self.assertEqual(picture.shape, (1, search.DIMENSIONS))
         self.assertEqual([r["input_type"] for r in requests], ["query", "passage", "passage"])
         self.assertTrue(all(r["model"] == search.MODEL_ID for r in requests))
         self.assertTrue(requests[2]["input"][0]["content"][0]["image_url"]["url"].startswith("data:image/jpeg;base64,"))
@@ -64,6 +70,21 @@ class OpenRouterTests(unittest.TestCase):
                 self.model.embed_query("test")
         self.assertIn("401", str(result.exception))
         self.assertNotIn("test-key", str(result.exception))
+
+    def test_wrong_dimensions_are_rejected_before_indexing_or_search(self):
+        with patch.object(search, "urlopen", return_value=FakeResponse(dimensions=2048)):
+            with self.assertRaisesRegex(RuntimeError, "dimensiones"):
+                self.model.embed_query("test")
+
+    def test_embedding_config_is_separate_from_answer_model(self):
+        search.ENV_FILE.write_text(
+            "EMBEDDING_MODEL=nvidia/nemotron-3.5-embed-8b:free\nEMBEDDING_DIMENSIONS=4096\n"
+            "RAG_PROVIDER=ollama\nOLLAMA_MODEL=lfm3:1.7b-q4_K_M\n", encoding="utf-8")
+        self.assertEqual(embedding_config.load_config(search.ENV_FILE),
+                         ("nvidia/nemotron-3.5-embed-8b:free", 4096))
+        search.ENV_FILE.write_text("EMBEDDING_DIMENSIONS=invalid\n", encoding="utf-8")
+        with self.assertRaisesRegex(ValueError, "EMBEDDING_DIMENSIONS"):
+            embedding_config.load_config(search.ENV_FILE)
 
     def test_index_search_reuse_and_incompatible_index(self):
         with tempfile.TemporaryDirectory() as tmp, patch.object(search, "urlopen", return_value=FakeResponse()):

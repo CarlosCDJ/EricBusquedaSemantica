@@ -9,7 +9,7 @@ from pathlib import Path
 from types import SimpleNamespace
 import unittest
 from unittest.mock import Mock, patch
-from urllib.error import HTTPError
+from urllib.error import HTTPError, URLError
 from urllib.parse import urlencode
 
 import numpy as np
@@ -33,13 +33,20 @@ class Response:
         pass
 
 
+class OllamaResponse(Response):
+    def __init__(self, answer=None, finish="stop"):
+        super().__init__(answer, finish)
+        self.result = {"message": self.result["choices"][0]["message"],
+                       "done": True, "done_reason": finish}
+
+
 class RagTests(unittest.TestCase):
     def setUp(self):
         temporary = tempfile.TemporaryDirectory(prefix="eric-rag-test-")
         self.addCleanup(temporary.cleanup)
         self.root = Path(temporary.name)
         config = self.root / ".env"
-        config.write_text(f"OPENROUTER_API_KEY=test-secret\nRAG_MODEL={rag.DEFAULT_MODEL}\n")
+        config.write_text(f"RAG_PROVIDER=openrouter\nOPENROUTER_API_KEY=test-secret\nRAG_MODEL={rag.DEFAULT_MODEL}\n")
         self.generator = rag.AnswerModel(config)
         self.folder = self.root / "documents"
         self.folder.mkdir()
@@ -54,7 +61,7 @@ class RagTests(unittest.TestCase):
         self.index.folder, self.index.dir = self.folder, self.directory
         self.index.items = [self.item]
         self.index.rows = [{"item": 0, "kind": "image"}]
-        self.index.vectors = np.eye(1, 2048, dtype=np.float32)
+        self.index.vectors = np.eye(1, search.DIMENSIONS, dtype=np.float32)
         self.index.revision = "revision-a"
         self.db = Mock()
         self.db.rag_scope.return_value = {"items": 1}
@@ -75,6 +82,15 @@ class RagTests(unittest.TestCase):
 
     def ask(self, question="¿Qué plan cuesta 99 al mes?"):
         return self.service.ask(question, str(self.folder), self.index.revision)
+
+    def use_ollama(self):
+        config = self.root / ".env"
+        config.write_text(f"RAG_PROVIDER=ollama\nOLLAMA_MODEL={rag.DEFAULT_OLLAMA_MODEL}\n"
+                          f"OLLAMA_BASE_URL={rag.OLLAMA_BASE_URL}\n"
+                          f"OPENROUTER_API_KEY=test-secret\nRAG_MODEL={rag.DEFAULT_MODEL}\n")
+        self.generator = rag.AnswerModel(config)
+        self.service.answer_model = self.generator
+        self.urlopen.return_value = OllamaResponse()
 
     def test_question_uses_db_evidence_images_and_validated_sources(self):
         result = self.ask()
@@ -140,6 +156,108 @@ class RagTests(unittest.TestCase):
         self.assertIn("cuota", str(error.exception))
         self.assertNotIn("test-secret", str(error.exception))
         self.urlopen.assert_called_once()
+
+    def test_ollama_uses_text_and_schema_without_images_or_cloud_credentials(self):
+        self.use_ollama()
+        # Numerous visual-only hits must not displace the one readable page.
+        row = self.db.rag_candidates.return_value["image"][0]
+        self.db.rag_candidates.return_value["image"] = [
+            {**row, "elemento_id": f"visual-{i}"} for i in range(12)]
+        with patch.object(rag, "image_content", side_effect=AssertionError("Text mode must not read images")):
+            result = self.ask()
+        self.assertTrue(result["sufficient"])
+        self.assertEqual(result["examined"], 1)
+        self.assertEqual(result["sources"][0]["citation"], "S1")
+        self.assertEqual(result["model"], rag.DEFAULT_OLLAMA_MODEL)
+        self.assertIsNone(result["cost_usd"])
+        request = self.urlopen.call_args.args[0]
+        self.assertEqual(request.full_url, rag.OLLAMA_BASE_URL + "/api/chat")
+        self.assertIsNone(request.get_header("Authorization"))
+        payload = json.loads(request.data)
+        self.assertEqual(payload["model"], rag.DEFAULT_OLLAMA_MODEL)
+        self.assertIsInstance(payload["messages"][1]["content"], str)
+        self.assertIn("99 al mes", payload["messages"][1]["content"])
+        self.assertNotIn("image", payload["messages"][1]["content"])
+        self.assertNotIn("test-secret", request.data.decode())
+        self.assertNotIn(str(self.folder), payload["messages"][1]["content"])
+        self.assertEqual(payload["format"]["properties"]["citations"]["items"]["enum"], ["S1"])
+        self.assertFalse(payload["stream"])
+        self.assertFalse(payload["think"])
+        self.assertFalse(self.generator.status()["supports_images"])
+        self.assertFalse(self.generator.status()["reasoning_enabled"])
+
+    def test_ollama_explains_visual_only_collection_without_generating(self):
+        self.use_ollama()
+        self.db.rag_candidates.return_value["text"] = []
+        result = self.ask()
+        self.assertFalse(result["sufficient"])
+        self.assertEqual(result["answer"], rag.NO_TEXT_EVIDENCE)
+        self.assertEqual(result["sources"], [])
+        self.assertEqual(result["examined"], 0)
+        self.urlopen.assert_not_called()
+
+    def test_ollama_also_rejects_unknown_citations_and_incomplete_answers(self):
+        self.use_ollama()
+        responses = [
+            OllamaResponse({"sufficient": True, "answer": "Inventado [S99].", "citations": ["S99"]}),
+            OllamaResponse({"sufficient": True, "answer": "Sin fuente.", "citations": []}),
+            OllamaResponse(finish="length"),
+        ]
+        unfinished = OllamaResponse()
+        unfinished.result["done"] = False
+        responses.append(unfinished)
+        for response in responses:
+            with self.subTest(response=response.result):
+                self.urlopen.return_value = response
+                with self.assertRaises(rag.RagError) as error:
+                    self.ask()
+                self.assertEqual(error.exception.status, 502)
+
+    def test_ollama_reports_insufficient_evidence_normally(self):
+        self.use_ollama()
+        self.urlopen.return_value = OllamaResponse({"sufficient": False, "answer": "", "citations": []})
+        result = self.ask()
+        self.assertEqual(result["answer"], rag.NO_EVIDENCE)
+        self.assertEqual(result["sources"], [])
+
+    def test_ollama_errors_identify_local_configuration_without_retrying(self):
+        self.use_ollama()
+        for failure, expected in [
+            (HTTPError(self.generator.url, 404, "error", {}, io.BytesIO(b"test-secret")), "OLLAMA_MODEL"),
+            (URLError("test-secret"), "OLLAMA_BASE_URL"),
+        ]:
+            with self.subTest(failure=type(failure).__name__):
+                self.urlopen.reset_mock()
+                self.urlopen.side_effect = failure
+                with self.assertRaises(rag.RagError) as error:
+                    self.ask()
+                self.assertIn(expected, str(error.exception))
+                self.assertNotIn("test-secret", str(error.exception))
+                self.urlopen.assert_called_once()
+
+    def test_provider_switch_has_independent_model_settings_and_validates_config(self):
+        config = self.root / "providers.env"
+        with patch.dict(rag.os.environ, {}, clear=True):
+            config.write_text("RAG_PROVIDER=ollama\n")
+            local = rag.AnswerModel(config)
+            self.assertTrue(local.status()["ready"])  # No OpenRouter key needed for generation.
+            self.assertEqual(local.model, rag.DEFAULT_OLLAMA_MODEL)
+            config.write_text("OPENROUTER_API_KEY=test-secret\n")
+            cloud = rag.AnswerModel(config)
+            self.assertTrue(cloud.status()["ready"])
+            self.assertEqual(cloud.model, rag.DEFAULT_MODEL)
+            self.assertTrue(cloud.supports_images)
+            for content, expected in [
+                ("RAG_PROVIDER=unknown\n", "RAG_PROVIDER"),
+                ("RAG_PROVIDER=ollama\nOLLAMA_BASE_URL=not-a-url\n", "OLLAMA_BASE_URL"),
+                ("RAG_PROVIDER=ollama\nOLLAMA_MODEL=bad model\n", "OLLAMA_MODEL"),
+            ]:
+                config.write_text(content)
+                invalid = rag.AnswerModel(config)
+                self.assertIn(expected, invalid.error)
+                with self.assertRaises(rag.RagError):
+                    invalid.answer("pregunta", [])
+        self.urlopen.assert_not_called()
 
     def test_wrong_folder_or_stale_revision_does_not_call_models(self):
         for folder, rev in ((str(self.root), self.index.revision), (str(self.folder), "old")):

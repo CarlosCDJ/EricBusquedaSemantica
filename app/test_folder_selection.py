@@ -37,11 +37,11 @@ class FolderSelectionTests(unittest.TestCase):
 
             def embed_images(self, paths, batch=1):
                 inputs.extend(paths)
-                return np.tile([0.6, 0.8], (len(paths), 1))
+                return np.tile(np.pad([0.6, 0.8], (0, search.DIMENSIONS - 2)), (len(paths), 1))
 
             def embed_documents(self, texts, batch=1):
                 inputs.extend(texts)
-                return np.tile([0.8, 0.6], (len(texts), 1))
+                return np.tile(np.pad([0.8, 0.6], (0, search.DIMENSIONS - 2)), (len(texts), 1))
 
             def embed_query(self, text):
                 raise AssertionError("Empty indexes should not need a query embedding")
